@@ -37,12 +37,15 @@ type FileSystem struct {
 	RetryPolicy         *RetryPolicy             // Retry policy for failed backend operations
 	Clock               Clock                    // interface to get wall clock time
 	FsInfo              FsInfo                   // Usage of HDFS, including capacity, remaining, used sizes.
+	WB                  *WriteBehind             // Write-behind uploads; nil when off
 
 	closeOnUnmount            []io.Closer     // list of opened files (zip archives) to be closed on unmount
 	closeOnUnmountLock        sync.Mutex      // mutex to protect closeOnUnmount
 	virtualRootCollisions     map[string]bool // Configured virtual root names that collide with a real backend entry at the mount root
 	virtualRootCollisionsLock sync.RWMutex    // guards virtualRootCollisions
 	tracker                   *nodeTracker    // which nodes the kernel holds, and removal of the others
+	root                      *DirINode       // the root the server walks; the control socket walks the same tree
+	rootOnce                  sync.Once
 }
 
 // Verify that *FileSystem implements necesary FUSE interfaces
@@ -73,6 +76,9 @@ func NewFileSystem(hdfsAccessors []HdfsAccessor, srcDir string, allowedPrefixes 
 	}
 	if err := filesystem.normalizeVirtualDirectoryConfig(); err != nil {
 		return nil, err
+	}
+	if WriteBehindEnabled && !readOnly {
+		filesystem.WB = NewWriteBehind(filesystem)
 	}
 	return filesystem, nil
 }
@@ -134,13 +140,18 @@ func (filesystem *FileSystem) Unmount(mountPoint string) error {
 	return err
 }
 
-// Returns root directory of the filesystem. Its attrs start expired, so the first
-// Attr fills them from SrcDir (DirINode.refreshRootAttrs).
+// Returns root directory of the filesystem, the same node on every call, so the
+// control socket walks the tree the server serves. Its attrs start expired, so
+// the first Attr fills them from SrcDir and they refresh each time they expire
+// (DirINode.refreshRootAttrs).
 func (filesystem *FileSystem) Root() (fs.Node, error) {
-	return newDirINode(filesystem, nil, Attrs{
-		Inode: 1,
-		Mode:  os.ModeDir,
-	}), nil
+	filesystem.rootOnce.Do(func() {
+		filesystem.root = newDirINode(filesystem, nil, Attrs{
+			Inode: 1,
+			Mode:  os.ModeDir,
+		})
+	})
+	return filesystem.root, nil
 }
 
 // Returns if given absoute path allowed by any of the prefixes

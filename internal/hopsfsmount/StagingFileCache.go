@@ -579,6 +579,7 @@ func (c *StagingFileCache) GetOrLoad(file *FileINode, operation string, checkRea
 			}
 		}
 		if cachedFile, ok := c.Get(absPath, int64(upstreamInfo.Size), upstreamInfo.Mtime); ok {
+			file.loadedBase = &upstreamInfo
 			return cachedFile, nil
 		}
 	} else {
@@ -597,6 +598,6 @@ func (c *StagingFileCache) GetOrLoad(file *FileINode, operation string, checkRea
 	}
 
 	// Download to staging file
-	stagingFile, err := file.newStagingFile(operation, true)
+	stagingFile, err := file.newStagingFile(operation, true, nil)
 	return stagingFile, err
 }

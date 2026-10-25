@@ -105,6 +105,14 @@ func main() {
 	}
 	hopsfsmount.InitStagingFileCache()
 
+	if hopsfsmount.ControlSocket != "" {
+		l, err := hopsfsmount.ServeControlSocket(fileSystem, hopsfsmount.ControlSocket)
+		if err != nil {
+			logger.Fatal(fmt.Sprintf("Failed to listen on control socket %s: %v", hopsfsmount.ControlSocket, err), nil)
+		}
+		defer l.Close()
+	}
+
 	// Taken by whichever ends the process first, a signal or Serve returning,
 	// and never released: the other waits on it until the process exits.
 	var exitMu sync.Mutex
@@ -114,8 +122,9 @@ func main() {
 		exitMu.Lock()
 		// Exits without waiting for Serve, which never returns where another
 		// process owns the kernel mount (the CSI sidecar, whose fusermount3 does
-		// nothing on an unmount). Every close() that returned has uploaded its
-		// file in FLUSH; a file still open fails its close.
+		// nothing on an unmount). Without write-behind every close() that
+		// returned has uploaded its file in FLUSH; with it, the exit drains the
+		// queued uploads first. A file still open fails its close.
 		unmountAndExit(fileSystem, mountPoint)
 	}()
 	err = fileSystem.Serve(c)
@@ -130,10 +139,16 @@ func main() {
 	unmountAndExit(fileSystem, mountPoint)
 }
 
-// unmountAndExit shuts down the staging cache, unmounts and exits 0. The
-// unmount fails where the mount was already detached, as by the legacy
-// container's preStop umount -l, which also ends Serve when no file is open.
+// unmountAndExit stops write-behind, shuts down the staging cache, unmounts and
+// exits 0. The unmount fails where the mount was already detached, as by the
+// legacy container's preStop umount -l, which also ends Serve when no file is
+// open.
 func unmountAndExit(fileSystem *hopsfsmount.FileSystem, mountPoint string) {
+	if fileSystem.WB != nil {
+		// Writes fenced, open files queued, uploads drained within stopDrainTimeout;
+		// what did not land is logged at ERROR with its path.
+		fileSystem.WB.Stop(hopsfsmount.StopDrainTimeout)
+	}
 	if hopsfsmount.StagingCache != nil {
 		hopsfsmount.StagingCache.Shutdown()
 	}

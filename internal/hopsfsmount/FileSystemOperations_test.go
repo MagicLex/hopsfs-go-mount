@@ -1161,6 +1161,18 @@ func withMount(t testing.TB, srcDir string, delaySyncUntilClose bool, fn func(mn
 
 func withMountAndPrefixes(t testing.TB, srcDir string, delaySyncUntilClose bool, allowedPrefixes []string, fn func(mntPath string, hdfsAccessor HdfsAccessor)) {
 	t.Helper()
+	withMountAndPrefixesFS(t, srcDir, delaySyncUntilClose, allowedPrefixes, func(mntPath string, hdfsAccessor HdfsAccessor, _ *FileSystem) {
+		fn(mntPath, hdfsAccessor)
+	})
+}
+
+func withMountFS(t testing.TB, srcDir string, delaySyncUntilClose bool, fn func(mntPath string, hdfsAccessor HdfsAccessor, fileSystem *FileSystem)) {
+	t.Helper()
+	withMountAndPrefixesFS(t, srcDir, delaySyncUntilClose, []string{"*"}, fn)
+}
+
+func withMountAndPrefixesFS(t testing.TB, srcDir string, delaySyncUntilClose bool, allowedPrefixes []string, fn func(mntPath string, hdfsAccessor HdfsAccessor, fileSystem *FileSystem)) {
+	t.Helper()
 
 	// Enable cache for this test
 	if StagingCache == nil {
@@ -1215,7 +1227,7 @@ func withMountAndPrefixes(t testing.TB, srcDir string, delaySyncUntilClose bool,
 	defer mnt.Close()
 	logger.Info(fmt.Sprintf("Connected to HopsFS. Mount point is %s", mnt.Dir), nil)
 
-	fn(mnt.Dir, hdfsAccessor)
+	fn(mnt.Dir, hdfsAccessor, fileSystem)
 }
 
 func mkdir(t testing.TB, dir string) {
