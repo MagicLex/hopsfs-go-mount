@@ -128,34 +128,49 @@ func main() {
 		unmountAndExit(fileSystem, mountPoint)
 	}()
 	err = fileSystem.Serve(c)
-	// Logged before the lock: a signal handled at the same moment exits 0.
+	// Logged before the lock: a signal handled at the same moment exits as the
+	// signal path does.
 	if err != nil {
 		logger.Error(fmt.Sprintf("Failed to serve FS. Error: %v", err), nil)
 	}
 	exitMu.Lock()
 	if err != nil {
+		// The uploads of files whose close returned still land before the exit.
+		drainWriteBehind(fileSystem)
 		os.Exit(1)
 	}
 	unmountAndExit(fileSystem, mountPoint)
 }
 
-// unmountAndExit stops write-behind, shuts down the staging cache, unmounts and
-// exits 0. The unmount fails where the mount was already detached, as by the
-// legacy container's preStop umount -l, which also ends Serve when no file is
-// open.
+// unmountAndExit drains write-behind, shuts down the staging cache, unmounts and
+// exits: 1 when an upload did not land, else 0. The unmount fails where the
+// mount was already detached, as by the legacy container's preStop umount -l,
+// which also ends Serve when no file is open. Conn.Close is never called: it
+// waits on the request reader, which a lazy unmount with a file open keeps
+// blocked; the exit closes /dev/fuse and the kernel ends the connection.
 func unmountAndExit(fileSystem *hopsfsmount.FileSystem, mountPoint string) {
-	if fileSystem.WB != nil {
-		// Writes fenced, open files queued, uploads drained within stopDrainTimeout;
-		// what did not land is logged at ERROR with its path.
-		fileSystem.WB.Stop(hopsfsmount.StopDrainTimeout)
-	}
+	landed := drainWriteBehind(fileSystem)
 	if hopsfsmount.StagingCache != nil {
 		hopsfsmount.StagingCache.Shutdown()
 	}
 	if err := fileSystem.Unmount(mountPoint); err != nil {
 		logger.Warn(fmt.Sprintf("Unable to unmount FS on exit. Error: %v", err), nil)
 	}
+	if !landed {
+		os.Exit(1)
+	}
 	os.Exit(0)
+}
+
+// drainWriteBehind fences writes, queues the files still open and waits up to
+// stopDrainTimeout for the uploads. What did not land is logged at ERROR with
+// its path. It returns false when an upload did not land.
+func drainWriteBehind(fileSystem *hopsfsmount.FileSystem) bool {
+	if fileSystem.WB == nil {
+		return true
+	}
+	unresolved, _ := fileSystem.WB.Stop(hopsfsmount.StopDrainTimeout)
+	return len(unresolved) == 0
 }
 
 func createStagingDir() {
