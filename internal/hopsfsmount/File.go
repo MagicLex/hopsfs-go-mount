@@ -591,7 +591,7 @@ func (file *FileINode) createStagingFile(operation string, existsInDFS bool) (*o
 	absPath := file.AbsolutePath()
 	if !existsInDFS && file.FileSystem.WB != nil {
 		// Write-behind: HopsFS gets the file at its first upload.
-		return file.newStagingFile(operation, false, nil)
+		return file.newStagingFile(operation, false)
 	}
 	if !existsInDFS { // it  is a new file so create it in the DFS
 		w, err := file.FileSystem.getDFSConnector().CreateFileWithGroup(absPath, ComputePermissions(file.Attrs.Mode), false, file.Attrs.DFSGroupName)
@@ -604,41 +604,33 @@ func (file *FileINode) createStagingFile(operation string, existsInDFS bool) (*o
 		file.pendingDFSWriter = w
 		logger.Info("Created file in DFS with group (writer kept open)", file.logInfo(logger.Fields{Operation: operation, Group: file.Attrs.DFSGroupName}))
 	} else {
-		// Request to write to existing file - stat to verify it exists and get metadata.
-		// The error is passed through: only a backend "not found" is ENOENT, a
-		// NameNode or connection failure stays EIO, so the application does not
-		// take a transient failure for a missing file.
-		upstreamInfo, err := file.FileSystem.getDFSConnector().Stat(absPath)
-		if err != nil {
-			logger.Error("Failed to stat file in DFS", file.logInfo(logger.Fields{Operation: operation, Error: err}))
-			return nil, err
-		}
-
-		// Check if we have a valid cached staging file for this path
-		if StagingCache != nil {
+		// Request to write to an existing file. A cached staging copy is checked
+		// against the file's current status; without one the load reads the
+		// status itself. Either error is passed through: only a backend "not
+		// found" is ENOENT, a NameNode or connection failure stays EIO, so the
+		// application does not take a transient failure for a missing file.
+		if StagingCache != nil && StagingCache.Contains(absPath) {
+			upstreamInfo, err := file.FileSystem.getDFSConnector().Stat(absPath)
+			if err != nil {
+				logger.Error("Failed to stat file in DFS", file.logInfo(logger.Fields{Operation: operation, Error: err}))
+				return nil, err
+			}
 			if localFile, ok := StagingCache.Get(absPath, int64(upstreamInfo.Size), upstreamInfo.Mtime); ok {
 				logger.Debug("Using cached staging file", file.logInfo(logger.Fields{Operation: operation}))
 				file.loadedBase = &upstreamInfo
 				return localFile, nil
 			}
 		}
-		return file.newStagingFile(operation, true, &upstreamInfo)
+		return file.newStagingFile(operation, true)
 	}
 
-	return file.newStagingFile(operation, existsInDFS, nil)
+	return file.newStagingFile(operation, existsInDFS)
 }
 
 // newStagingFile creates an unlinked staging file and optionally downloads content from DFS.
-// base is the HopsFS status just read for the download; under write-behind a download without
-// one reads it first, so the base never postdates the content.
-func (file *FileINode) newStagingFile(operation string, download bool, base *Attrs) (*os.File, error) {
-	if download && base == nil && file.FileSystem.WB != nil {
-		a, err := file.FileSystem.getDFSConnector().Stat(file.AbsolutePath())
-		if err != nil {
-			return nil, err
-		}
-		base = &a
-	}
+// A download sets loadedBase to the HopsFS status read before its bytes, so the base never
+// postdates the content.
+func (file *FileINode) newStagingFile(operation string, download bool) (*os.File, error) {
 	stagingFile, err := os.CreateTemp(StagingDir, "stage")
 	if err != nil {
 		logger.Error("Failed to create staging file", file.logInfo(logger.Fields{Operation: operation, Error: err}))
@@ -648,7 +640,6 @@ func (file *FileINode) newStagingFile(operation string, download bool, base *Att
 	os.Remove(stagingFile.Name())
 
 	if download {
-		file.loadedBase = base
 		if err := file.downloadToStaging(stagingFile, operation); err != nil {
 			stagingFile.Close()
 			return nil, err
@@ -673,6 +664,19 @@ func (file *FileINode) downloadToStaging(stagingFile *os.File, operation string)
 		return err
 	}
 	defer reader.Close()
+
+	// The open read the file's status; a reader that does not carry it gets it here, still
+	// before the first byte.
+	if sr, ok := reader.(statusReader); ok {
+		base := sr.Status()
+		file.loadedBase = &base
+	} else if file.FileSystem.WB != nil {
+		base, err := file.FileSystem.getDFSConnector().Stat(absPath)
+		if err != nil {
+			return err
+		}
+		file.loadedBase = &base
+	}
 
 	nc, err := io.Copy(stagingFile, reader)
 	if err != nil {

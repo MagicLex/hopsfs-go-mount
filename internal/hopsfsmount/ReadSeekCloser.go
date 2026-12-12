@@ -11,3 +11,8 @@ type ReadSeekCloser interface {
 	Read(buffer []byte) (int, error) // Read a chunk of data
 	Close() error                    // Closes the stream
 }
+
+// A reader that knows the file status its open read.
+type statusReader interface {
+	Status() Attrs
+}
