@@ -407,47 +407,47 @@ func (wb *WriteBehind) publish(file *FileINode, p string, base *Attrs, gen uint6
 		}
 	}
 
+	// Each call asks the pool: a connector kept for several calls would queue them on itself
+	// while the others are free.
 	wbStage("before-publish", p)
-	accessor := wb.fs.getDFSConnector()
 	if base != nil {
-		current, err := accessor.Stat(p)
+		current, err := wb.fs.getDFSConnector().Stat(p)
 		if err != nil && err != syscall.ENOENT {
 			return Attrs{}, "", err
 		}
 		if err == syscall.ENOENT || !sameVersion(current, *base) {
-			return wb.toConflict(accessor, p, temp, tuple, gen)
+			return wb.toConflict(p, temp, tuple, gen)
 		}
-		if err := accessor.Rename2(temp, p, hdfs.RENAME_OPTION_NONE); err != nil {
+		if err := wb.fs.getDFSConnector().Rename2(temp, p, hdfs.RENAME_OPTION_NONE); err != nil {
 			return Attrs{}, "", err
 		}
 		return tuple, "", nil
 	}
 
-	if err := accessor.Rename2(temp, p, hdfs.RENAME_NOREPLACE); err != nil {
+	if err := wb.fs.getDFSConnector().Rename2(temp, p, hdfs.RENAME_NOREPLACE); err != nil {
 		// A retried rename whose first call landed answers "exists": then the path holds ours.
 		if err == syscall.EEXIST {
-			if current, statErr := accessor.Stat(p); statErr == nil && sameVersion(current, tuple) {
+			if current, statErr := wb.fs.getDFSConnector().Stat(p); statErr == nil && sameVersion(current, tuple) {
 				return tuple, "", nil
 			}
-			return wb.toConflict(accessor, p, temp, tuple, gen)
+			return wb.toConflict(p, temp, tuple, gen)
 		}
 		return Attrs{}, "", err
 	}
 	return tuple, "", nil
 }
 
-func (wb *WriteBehind) toConflict(accessor HdfsAccessor, p, temp string, tuple Attrs, gen uint64) (Attrs, string, error) {
+func (wb *WriteBehind) toConflict(p, temp string, tuple Attrs, gen uint64) (Attrs, string, error) {
 	conflict := fmt.Sprintf("%s.conflict-%s-%d", p, wb.fs.Clock.Now().UTC().Format("20060102T150405.000Z"), gen)
-	if err := accessor.Rename2(temp, conflict, hdfs.RENAME_NOREPLACE); err != nil {
+	if err := wb.fs.getDFSConnector().Rename2(temp, conflict, hdfs.RENAME_NOREPLACE); err != nil {
 		return Attrs{}, "", fmt.Errorf("conflict on %s, and moving ours to %s failed: %w", p, conflict, err)
 	}
 	return tuple, conflict, nil
 }
 
 func (wb *WriteBehind) writeTemp(file *FileINode, lrwfp *LocalRWFileProxy, temp, p string) (Attrs, error) {
-	accessor := wb.fs.getDFSConnector()
 	attrs := file.attrs()
-	w, err := accessor.CreateFileWithGroup(temp, attrs.Mode, true, attrs.DFSGroupName)
+	w, err := wb.fs.getDFSConnector().CreateFileWithGroup(temp, attrs.Mode, true, attrs.DFSGroupName)
 	if err != nil {
 		return Attrs{}, err
 	}
@@ -479,7 +479,7 @@ func (wb *WriteBehind) writeTemp(file *FileINode, lrwfp *LocalRWFileProxy, temp,
 	}
 	wbStage("temp-complete", p)
 	// Nobody else writes the temp, so this is exactly our bytes; a rename keeps all three.
-	return accessor.Stat(temp)
+	return wb.fs.getDFSConnector().Stat(temp)
 }
 
 func sameVersion(a, b Attrs) bool {
