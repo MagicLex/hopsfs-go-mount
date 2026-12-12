@@ -138,12 +138,15 @@ func TestListingAndTruncateOfAFileShareItsAttributes(t *testing.T) {
 		meet()
 		return []Attrs{{Name: "f", Mode: 0644, Size: 9}}, nil
 	})
+	// A truncate that names no handle goes through a handle of the mount's own, whose open
+	// checks read access. The writable handle still owes its flush, so nothing is uploaded.
+	connector.EXPECT().CheckAccess("/f", gomock.Any()).Return(nil)
 	runConcurrently(
 		func() {
 			_, err := root.ReadDirAll(nil)
 			assert.Nil(t, err)
 		},
-		// A truncate of a staged file makes no backend call.
+		// A truncate of a staged file makes no other backend call.
 		func() {
 			meet()
 			assert.Nil(t, file.Setattr(nil, &fuse.SetattrRequest{Valid: fuse.SetattrSize, Size: 2}, &fuse.SetattrResponse{}))
