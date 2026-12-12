@@ -598,6 +598,6 @@ func (c *StagingFileCache) GetOrLoad(file *FileINode, operation string, checkRea
 	}
 
 	// Download to staging file
-	stagingFile, err := file.newStagingFile(operation, true, nil)
+	stagingFile, err := file.newStagingFile(operation, true)
 	return stagingFile, err
 }

@@ -129,7 +129,7 @@ func TestFaultTolerantWriteFile(t *testing.T) {
 
 // openExistingFileReadOnly opens a file the backend has, with 5 bytes. The
 // mount opens it read-only and switches the handle to a staging copy on the
-// first write or truncate, which stats the file again.
+// first write or truncate, which opens the file again to load it.
 func openExistingFileReadOnly(t *testing.T, name string) (*FileHandle, *MockHdfsAccessor, *MockReadSeekCloserWithPseudoRandomContent) {
 	// With the staging cache on, the open itself downloads a staging copy and
 	// there is no switch to test.
@@ -159,7 +159,7 @@ func openExistingFileReadOnly(t *testing.T, name string) (*FileHandle, *MockHdfs
 func TestTruncateReturnsTheErrorOfAFailedSwitchToStaging(t *testing.T) {
 	fileHandle, hdfsAccessor, reader := openExistingFileReadOnly(t, "existing")
 
-	hdfsAccessor.EXPECT().Stat("/existing").Return(Attrs{}, syscall.EIO)
+	hdfsAccessor.EXPECT().OpenRead("/existing").Return(nil, syscall.EIO)
 	assert.Equal(t, syscall.EIO, fileHandle.Truncate(0))
 
 	assert.False(t, reader.IsClosed)
@@ -181,11 +181,10 @@ func TestWriteReturnsTheErrorOfAFailedSwitchToStaging(t *testing.T) {
 		return err
 	}
 
-	hdfsAccessor.EXPECT().Stat("/existing").Return(Attrs{}, syscall.EIO)
+	hdfsAccessor.EXPECT().OpenRead("/existing").Return(nil, syscall.EIO)
 	assert.Equal(t, syscall.EIO, write())
 	assert.False(t, reader.IsClosed)
 
-	hdfsAccessor.EXPECT().Stat("/existing").Return(Attrs{Name: "existing", Mode: os.FileMode(0644), Size: 5}, nil)
 	hdfsAccessor.EXPECT().OpenRead("/existing").Return(&MockReadSeekCloserWithPseudoRandomContent{FileSize: 5, ReaderStats: &ReaderStats{}}, nil)
 	assert.Nil(t, write())
 	assert.True(t, reader.IsClosed)
@@ -200,7 +199,6 @@ func TestWriteClosesTheReaderOfAFailedDownloadToStaging(t *testing.T) {
 	download := NewMockReadSeekCloser(gomock.NewController(t))
 	download.EXPECT().Read(gomock.Any()).Return(0, syscall.EIO)
 	download.EXPECT().Close().Return(nil)
-	hdfsAccessor.EXPECT().Stat("/existing").Return(Attrs{Name: "existing", Mode: os.FileMode(0644), Size: 5}, nil)
 	hdfsAccessor.EXPECT().OpenRead("/existing").Return(download, nil)
 
 	err := fileHandle.Write(nil, &fuse.WriteRequest{Data: []byte("hello world"), Offset: int64(0)}, &fuse.WriteResponse{})

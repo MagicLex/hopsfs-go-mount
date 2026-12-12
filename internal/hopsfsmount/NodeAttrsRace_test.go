@@ -39,10 +39,10 @@ func newMockedFileSystem(t *testing.T) (*gomock.Controller, *MockHdfsAccessor, *
 func openForWrite(t *testing.T, connector *MockHdfsAccessor, file *FileINode, path string) *FileHandle {
 	t.Helper()
 	// The open reads the file, the first write copies it to the staging file.
+	// The load takes the file's status from its open read: no Stat.
 	connector.EXPECT().OpenRead(path).DoAndReturn(func(string) (ReadSeekCloser, error) {
 		return &MockReadSeekCloserWithPseudoRandomContent{FileSize: 5, ReaderStats: &ReaderStats{}}, nil
 	}).Times(2)
-	connector.EXPECT().Stat(path).Return(Attrs{Mode: 0644, Size: 5}, nil)
 	h, err := file.Open(nil, &fuse.OpenRequest{Flags: fuse.OpenWriteOnly}, &fuse.OpenResponse{})
 	require.NoError(t, err)
 	handle := h.(*FileHandle)
