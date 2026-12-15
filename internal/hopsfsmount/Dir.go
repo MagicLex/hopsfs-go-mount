@@ -660,6 +660,15 @@ func (dir *DirINode) Register() bool {
 	return dir.FileSystem.tracker.register(&dir.trackedNode, true)
 }
 
+// Unregister runs with the FUSE server's node table locked; see FileINode.Unregister.
 func (dir *DirINode) Unregister() {
-	dir.FileSystem.tracker.unregister(&dir.trackedNode, true)
+	keep := dir.hasPendingUploads()
+	dir.FileSystem.tracker.unregister(&dir.trackedNode, true, keep)
+}
+
+// hasPendingUploads reports whether write-behind holds an entry for a file
+// below the directory: a lookup must then walk this node to the staged file.
+func (dir *DirINode) hasPendingUploads() bool {
+	wb := dir.FileSystem.WB
+	return wb != nil && wb.pendingUnder(dir.AbsolutePath())
 }

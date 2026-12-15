@@ -169,6 +169,19 @@ func (wb *WriteBehind) pending(p string) bool {
 	return ok
 }
 
+// Whether an entry lies below dir. A scan of the entries, which WriteBehindMaxFiles and the
+// files open for write bound.
+func (wb *WriteBehind) pendingUnder(dir string) bool {
+	wb.mu.Lock()
+	defer wb.mu.Unlock()
+	for p := range wb.entries {
+		if inScope(p, dir) {
+			return true
+		}
+	}
+	return false
+}
+
 // Queues the staged content of file as a new generation and returns it. Waits at most
 // WriteBehindWait for room; past it the entry is failed with the bytes kept staged.
 // Caller holds file.dataMutex.

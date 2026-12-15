@@ -583,8 +583,18 @@ func (file *FileINode) Register() bool {
 	return file.FileSystem.tracker.register(&file.trackedNode, false)
 }
 
+// Unregister runs with the FUSE server's node table locked. The pending check
+// takes attrMu and write-behind's lock, both leaves, and does no I/O.
 func (file *FileINode) Unregister() {
-	file.FileSystem.tracker.unregister(&file.trackedNode, false)
+	keep := file.hasPendingUpload()
+	file.FileSystem.tracker.unregister(&file.trackedNode, false, keep)
+}
+
+// hasPendingUpload reports whether write-behind holds an entry for the file's
+// current path: a lookup must then find this node, not HopsFS.
+func (file *FileINode) hasPendingUpload() bool {
+	wb := file.FileSystem.WB
+	return wb != nil && wb.pending(file.AbsolutePath())
 }
 
 // Lock order: fileHandleMutex (1) alone

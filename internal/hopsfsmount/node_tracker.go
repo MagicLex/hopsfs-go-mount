@@ -31,6 +31,11 @@ const (
 	// nodeDead: never handed to the kernel again. Whoever finds it in a
 	// children map treats the name as absent.
 	nodeDead
+	// nodeKept: the kernel forgot it while write-behind still held an upload
+	// of the file, or of a file below the directory. It stays in its parent's
+	// map, so a lookup returns the staged file and not HopsFS, until a pass
+	// finds the upload landed.
+	nodeKept
 )
 
 const (
@@ -71,6 +76,7 @@ type trackedNode struct {
 	list       *nodeList
 	prev, next *trackedNode
 	expires    time.Time // unreferenced nodes: when the worker drops them
+	keptSeq    uint64    // kept nodes: which keep this is, so a pass does not end a later one
 }
 
 func (tn *trackedNode) init(owner fs.Node, parent Pather, name string) {
@@ -158,7 +164,8 @@ type trackerStats struct {
 //
 // mu is a leaf lock: nothing else is locked and no call into the FUSE server
 // is made while it is held. Register and Unregister take it with the server's
-// node table locked.
+// node table locked. Write-behind's lock is never taken with mu held: whether
+// an upload is pending is asked before mu is taken, or after it is released.
 type nodeTracker struct {
 	clock           Clock
 	maxUnreferenced int
@@ -173,6 +180,8 @@ type nodeTracker struct {
 	unreferenced nodeList // oldest first, which is also expiry order
 	files        nodeList // referenced files, oldest first
 	dirs         int      // referenced directories
+	kept         nodeList // nodes in nodeKept, files and directories
+	keeps        uint64   // keeps so far, the source of keptSeq
 	dead         []*trackedNode
 
 	// Written by measurePressure only.
@@ -266,6 +275,8 @@ func (t *nodeTracker) register(tn *trackedNode, isDir bool) bool {
 		return false
 	case nodeUnreferenced:
 		t.unreferenced.remove(tn)
+	case nodeKept:
+		t.kept.remove(tn)
 	}
 	tn.state.Store(int32(nodeReferenced))
 	if isDir {
@@ -276,7 +287,11 @@ func (t *nodeTracker) register(tn *trackedNode, isDir bool) bool {
 	return true
 }
 
-func (t *nodeTracker) unregister(tn *trackedNode, isDir bool) {
+// unregister handles the kernel's FORGET. keep, which the caller computes
+// before the call, says that write-behind holds an upload of the file or of a
+// file below the directory: then the node is kept, not dead. Either way it no
+// longer counts as referenced, so a directory leaves dirs here, once.
+func (t *nodeTracker) unregister(tn *trackedNode, isDir bool, keep bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if isDir {
@@ -284,9 +299,65 @@ func (t *nodeTracker) unregister(tn *trackedNode, isDir bool) {
 	} else if tn.list != nil {
 		tn.list.remove(tn)
 	}
+	t.stats.forgotten.Add(1)
+	if keep {
+		t.keeps++
+		tn.keptSeq = t.keeps
+		tn.state.Store(int32(nodeKept))
+		t.kept.pushBack(tn)
+		return
+	}
 	tn.state.Store(int32(nodeDead))
 	t.dead = append(t.dead, tn)
-	t.stats.forgotten.Add(1)
+}
+
+// keptNodePending reports whether write-behind still holds an upload of a
+// kept file, or of a file below a kept directory. Called without mu.
+func keptNodePending(node fs.Node) bool {
+	switch n := node.(type) {
+	case *FileINode:
+		return n.hasPendingUpload()
+	case *DirINode:
+		return n.hasPendingUploads()
+	}
+	return false
+}
+
+type keptNode struct {
+	tn  *trackedNode
+	seq uint64
+}
+
+// releaseKept marks dead the kept nodes whose uploads have landed, so the
+// rest of the pass detaches them. Write-behind is asked without mu; a node
+// looked up again, or kept again, meanwhile is left as it is.
+func (t *nodeTracker) releaseKept() {
+	t.mu.Lock()
+	kept := make([]keptNode, 0, t.kept.len)
+	for tn := t.kept.head; tn != nil; tn = tn.next {
+		kept = append(kept, keptNode{tn, tn.keptSeq})
+	}
+	t.mu.Unlock()
+
+	landed := kept[:0]
+	for _, k := range kept {
+		if !keptNodePending(k.tn.owner) {
+			landed = append(landed, k)
+		}
+	}
+	if len(landed) == 0 {
+		return
+	}
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, k := range landed {
+		if k.tn.is(nodeKept) && k.tn.keptSeq == k.seq {
+			t.kept.remove(k.tn)
+			k.tn.state.Store(int32(nodeDead))
+			t.dead = append(t.dead, k.tn)
+		}
+	}
 }
 
 func (t *nodeTracker) moved(tn *trackedNode, parent *baseDirNode, name string) {
@@ -319,11 +390,12 @@ type eviction struct {
 	file   *FileINode
 }
 
-// pass does one round of the worker's jobs: drop expired unreferenced nodes,
-// detach dead nodes from their parents, and under memory pressure drop every
-// unreferenced node, which takes no kernel call, and ask the kernel to give
-// files up.
+// pass does one round of the worker's jobs: release kept nodes whose uploads
+// have landed, drop expired unreferenced nodes, detach dead nodes from their
+// parents, and under memory pressure drop every unreferenced node, which takes
+// no kernel call, and ask the kernel to give files up.
 func (t *nodeTracker) pass(now time.Time) {
+	t.releaseKept()
 	evicting := t.evicting.Load()
 	t.mu.Lock()
 	for tn := t.unreferenced.head; tn != nil && (evicting || now.After(tn.expires)); tn = t.unreferenced.head {
@@ -394,8 +466,9 @@ func (t *nodeTracker) evictOldestFiles() {
 
 	for _, e := range evictions {
 		// The kernel drops the name whatever it refers to by now, so a file
-		// that was renamed or replaced meanwhile is left alone.
-		if e.file.inUse() || !e.parent.hasChild(e.name, e.file) {
+		// that was renamed or replaced meanwhile is left alone. A file with a
+		// pending upload would only be kept by its FORGET.
+		if e.file.inUse() || e.file.hasPendingUpload() || !e.parent.hasChild(e.name, e.file) {
 			continue
 		}
 		t.stats.fileEvictions.Add(1)
@@ -429,11 +502,11 @@ func (t *nodeTracker) start(invalidate func(parent fs.Node, name string) error) 
 
 func (t *nodeTracker) logStats() {
 	t.mu.Lock()
-	unreferenced, files, dirs := t.unreferenced.len, t.files.len, t.dirs
+	unreferenced, files, dirs, kept := t.unreferenced.len, t.files.len, t.dirs, t.kept.len
 	t.mu.Unlock()
 	s := &t.stats
-	logger.Info(fmt.Sprintf("Nodes: unreferenced=%d files=%d dirs=%d heapLive=%d heapLimit=%d evicting=%v refusing=%v "+
+	logger.Info(fmt.Sprintf("Nodes: unreferenced=%d files=%d dirs=%d kept=%d heapLive=%d heapLimit=%d evicting=%v refusing=%v "+
 		"refused=%d forgotten=%d fileEvictions=%d outOfMemory=%d",
-		unreferenced, files, dirs, t.heapLive(), t.heapLimit(), t.evicting.Load(), t.refusing.Load(),
+		unreferenced, files, dirs, kept, t.heapLive(), t.heapLimit(), t.evicting.Load(), t.refusing.Load(),
 		s.refused.Load(), s.forgotten.Load(), s.fileEvictions.Load(), s.outOfMemory.Load()), nil)
 }
