@@ -183,7 +183,7 @@ func (file *FileINode) RemoveHandle(handle *FileHandle) {
 // no Flush did.
 func (file *FileINode) closeStaging() {
 	// A file write-behind has not landed keeps its staged copy: the upload reads it.
-	if wb := file.FileSystem.WB; wb != nil && wb.retain(file.AbsolutePath(), file.isDirty) {
+	if wb := file.FileSystem.WB; wb != nil && wb.retain(file, file.isDirty) {
 		return
 	}
 	if file.fileProxy != nil { // if not already closed
@@ -209,6 +209,22 @@ func (file *FileINode) closeStaging() {
 		// isDirty should only be cleared by successful flush (which holds dataMutex)
 		logger.Info("Staging file is closed", file.logInfo(logger.Fields{Operation: Close}))
 	}
+}
+
+// closeDroppedStaging closes the staged copy of a file whose write-behind entry was dropped
+// (unlinked before it landed) once no handle holds it. Not closeStaging: the staging cache would
+// keep bytes of a path that no longer exists.
+// Lock order: fileHandleMutex (1) alone
+func (file *FileINode) closeDroppedStaging() {
+	file.lockFileHandles()
+	defer file.unlockFileHandles()
+	if len(file.activeHandles) > 0 || file.fileProxy == nil {
+		return
+	}
+	if err := file.fileProxy.Close(); err != nil {
+		logger.Error("Failed to close staging file", file.logInfo(logger.Fields{Operation: Remove, Error: err}))
+	}
+	file.fileProxy = nil
 }
 
 // Marks file as dirty (has unflushed writes)
@@ -807,6 +823,10 @@ func (file *FileINode) NewFileHandle(existsInDFS bool, flags fuse.OpenFlags) (*F
 // StagingFileCache.GetOrLoad when the cache holds the file (HOPSFS-432). A denial is EPERM.
 // Caller holds fileMutex.
 func (file *FileINode) checkReadAccess(absPath string) error {
+	if wb := file.FileSystem.WB; wb != nil && wb.localOnly(absPath) {
+		// HopsFS has no such path until the first upload, and this mount's user created it.
+		return nil
+	}
 	now := file.FileSystem.Clock.Now()
 	if file.readAccessCheckedPath == absPath && now.Before(file.readAccessCheckedAt.Add(CacheAttrsTimeDuration)) {
 		return nil

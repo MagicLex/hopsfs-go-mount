@@ -328,6 +328,10 @@ type keptNode struct {
 	seq uint64
 }
 
+// releaseKeptHook, when set (tests only), runs in releaseKept between asking
+// write-behind and taking mu again.
+var releaseKeptHook func()
+
 // releaseKept marks dead the kept nodes whose uploads have landed, so the
 // rest of the pass detaches them. Write-behind is asked without mu; a node
 // looked up again, or kept again, meanwhile is left as it is.
@@ -347,6 +351,9 @@ func (t *nodeTracker) releaseKept() {
 	}
 	if len(landed) == 0 {
 		return
+	}
+	if hook := releaseKeptHook; hook != nil {
+		hook()
 	}
 
 	t.mu.Lock()

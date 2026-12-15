@@ -264,7 +264,8 @@ func (dir *baseDirNode) unlockChildrenMutex() {
 // attributes and parent are cache, for an Attr request. It makes no node and
 // puts none in the children map: Attr runs without the parent's lock, beside
 // a remove or rename of the name. A failed stat takes self out of the map,
-// leaving a node made under the name since, and records nothing as absent:
+// leaving a node made under the name since, unless write-behind holds an
+// entry at or below the path, and records nothing as absent:
 // only a lookup, which holds the directory's lock, does. When the path has
 // become a directory where self is a file, or the reverse, self is taken out
 // of the map so that the next lookup makes the right node.
@@ -284,6 +285,11 @@ func refreshAttrsFromParent(cache *attrCache, self fs.Node, operation string) er
 	a, err := dir.FileSystem.getDFSConnector().Stat(backendPath)
 	if err != nil {
 		logger.Info("Stat failed on backend", logger.Fields{Operation: operation, Path: backendPath, Error: err})
+		// The kernel still holds self, and write-behind uploads through the nodes below it: a
+		// second node for the path would split them.
+		if wb := dir.FileSystem.WB; wb != nil && wb.pendingUnder(backendPath) {
+			return err
+		}
 		// A rename of self can have filed another node under name since,
 		// which this answer is not about.
 		if dir.removeChildIfSame(name, self) {

@@ -340,7 +340,8 @@ func (dir *DirINode) Create(ctx context.Context, req *fuse.CreateRequest, resp *
 		}
 		file.unlockData()
 		if err != nil {
-			// Fenced by a stop since the check above: nothing of this file was let in.
+			// Fenced by a stop since the check above, or write-behind holds the path for another
+			// node: nothing of this file was let in.
 			file.RemoveHandle(handle)
 			if StagingCache != nil {
 				StagingCache.Remove(targetPath)
@@ -611,6 +612,9 @@ func (dir *DirINode) refreshRootAttrs() error {
 func (dir *DirINode) removeWriteBehind(name, targetPath string) (bool, error) {
 	wb := dir.FileSystem.WB
 	if wb.cancelNew(targetPath) {
+		if file, ok := dir.getChildInode(Remove, name).(*FileINode); ok {
+			file.closeDroppedStaging()
+		}
 		dir.removeChildInode(Remove, name)
 		dir.addNegativeCacheEntry(name)
 		logger.Info("Removed a file HopsFS never had", logger.Fields{Operation: Remove, Path: targetPath})

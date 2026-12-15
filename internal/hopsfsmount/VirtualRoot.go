@@ -253,6 +253,10 @@ func (dir *VirtualDirINode) statInodeInHopsFS(operation, name string, attrs *Att
 	a, err := dir.FileSystem.getDFSConnector().Stat(path.Join(dir.AbsolutePath(), name))
 	if err != nil {
 		logger.Info("Stat failed on backend", logger.Fields{Operation: operation, Path: path.Join(dir.AbsolutePath(), name), Error: err})
+		// A leaf with a write-behind entry at or below it keeps its node, as in refreshAttrsFromParent.
+		if wb := dir.FileSystem.WB; wb != nil && wb.pendingUnder(path.Join(dir.AbsolutePath(), name)) {
+			return nil, err
+		}
 		dir.removeChildInode(operation, name)
 		if err == syscall.ENOENT {
 			dir.addNegativeCacheEntry(name)

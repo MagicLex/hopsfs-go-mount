@@ -31,7 +31,12 @@ import (
 // rename is replaced: HopsFS has no compare-and-swap rename.
 //
 // Lock order: wbMu is the lowest lock. A goroutine holding a file's dataMutex, fileMutex or
-// fileHandleMutex may take wbMu; one holding wbMu takes no other lock.
+// fileHandleMutex may take wbMu; one holding wbMu takes only attrMu (through AbsolutePath), which
+// is last everywhere.
+//
+// An entry uploads the staged copy of one node, e.file. While it exists, a write, create or close
+// of the same path through another node is refused with EIO: the two nodes can hold different
+// bytes, and only one of them would reach HopsFS.
 
 // wbStageHook, when set (tests only), runs at each stage of an upload: "temp-complete" after
 // the temp is complete and before its status is read, "before-publish" before the check and
@@ -120,8 +125,20 @@ func (wb *WriteBehind) created(file *FileINode) error {
 		return syscall.EROFS
 	}
 	p := file.AbsolutePath()
+	if wb.heldByOther(p, file, Create) {
+		return syscall.EIO
+	}
 	wb.entries[p] = &wbEntry{path: p, file: file, state: wbLocal}
 	return nil
+}
+
+// heldByOther reports, and logs, an entry of p that a node other than file holds. Caller holds wb.mu.
+func (wb *WriteBehind) heldByOther(p string, file *FileINode, operation string) bool {
+	if e, ok := wb.entries[p]; ok && e.file != file {
+		logger.Error("Write-behind holds this path for another node", logger.Fields{Operation: operation, Path: p})
+		return true
+	}
+	return false
 }
 
 // Admits a change to file's content: refused once writes are fenced, else the file is registered
@@ -133,6 +150,9 @@ func (wb *WriteBehind) admit(file *FileINode) error {
 		return syscall.EROFS
 	}
 	p := file.AbsolutePath()
+	if wb.heldByOther(p, file, Write) {
+		return syscall.EIO
+	}
 	if _, ok := wb.entries[p]; !ok {
 		wb.entries[p] = &wbEntry{path: p, file: file, state: wbLocal, base: file.loadedBase, landed: 1, staged: 1}
 	}
@@ -145,14 +165,16 @@ func (wb *WriteBehind) isFenced() bool {
 	return wb.fenced
 }
 
-// Whether p's staged copy must stay because something of it is not on HopsFS. A registered entry
-// with nothing pending (a change admitted that never happened) is dropped. Callers closing the
-// last handle hold the file's dataMutex, which guards dirty.
-func (wb *WriteBehind) retain(p string, dirty bool) bool {
+// Whether file's staged copy must stay because something of it is not on HopsFS. A registered
+// entry with nothing pending (a change admitted that never happened) is dropped. An entry of
+// another node is neither file's to keep nor to drop. Callers closing the last handle hold the
+// file's dataMutex, which guards dirty.
+func (wb *WriteBehind) retain(file *FileINode, dirty bool) bool {
 	wb.mu.Lock()
 	defer wb.mu.Unlock()
+	p := file.AbsolutePath()
 	e, ok := wb.entries[p]
-	if !ok {
+	if !ok || e.file != file {
 		return false
 	}
 	if !dirty && e.state == wbLocal && e.landed == e.staged && e.landed > 0 {
@@ -174,12 +196,24 @@ func (wb *WriteBehind) pending(p string) bool {
 func (wb *WriteBehind) pendingUnder(dir string) bool {
 	wb.mu.Lock()
 	defer wb.mu.Unlock()
+	if dir == "" || dir == "/" {
+		return len(wb.entries) > 0
+	}
+	below := strings.TrimSuffix(dir, "/") + "/"
 	for p := range wb.entries {
-		if inScope(p, dir) {
+		if p == dir || strings.HasPrefix(p, below) {
 			return true
 		}
 	}
 	return false
+}
+
+// Whether p exists only in this mount: created here, and no upload of it landed.
+func (wb *WriteBehind) localOnly(p string) bool {
+	wb.mu.Lock()
+	defer wb.mu.Unlock()
+	e, ok := wb.entries[p]
+	return ok && e.base == nil && e.landed == 0
 }
 
 // Queues the staged content of file as a new generation and returns it. Waits at most
@@ -193,6 +227,9 @@ func (wb *WriteBehind) enqueueBy(file *FileINode, size int64, deadline time.Time
 	wb.mu.Lock()
 	defer wb.mu.Unlock()
 	p := file.AbsolutePath()
+	if wb.heldByOther(p, file, Flush) {
+		return 0, syscall.EIO
+	}
 	e, ok := wb.entries[p]
 	if !ok {
 		e = &wbEntry{path: p, file: file, base: file.loadedBase, landed: 1, staged: 1}
@@ -335,10 +372,11 @@ func (wb *WriteBehind) upload(e *wbEntry, base *Attrs) {
 	file := e.file
 	file.lockData()
 	wb.mu.Lock()
-	gen := e.staged
+	// renamed changes e.path under wb.mu.
+	gen, p := e.staged, e.path
 	wb.mu.Unlock()
 
-	tuple, conflictPath, err := wb.publish(file, e.path, base, gen)
+	tuple, conflictPath, err := wb.publish(file, p, base, gen)
 
 	wb.mu.Lock()
 	switch {
