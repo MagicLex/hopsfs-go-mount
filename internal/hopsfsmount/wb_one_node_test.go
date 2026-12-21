@@ -141,7 +141,7 @@ func TestWriteBehindRefusesASecondNodeForAPendingPath(t *testing.T) {
 		{"created", func() error { return wb.created(n2) }},
 		{"admit", func() error { return wb.admit(n2) }},
 		{"enqueueBy", func() error {
-			_, err := wb.enqueueBy(n2, 7, time.Now().Add(time.Second))
+			_, err := wb.enqueueBy(n2, 7, time.Now().Add(time.Second), false)
 			return err
 		}},
 	} {

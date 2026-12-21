@@ -285,9 +285,11 @@ func (wb *WriteBehind) queueGen(e *wbEntry, size int64) uint64 {
 	return e.staged
 }
 
-// Queues the staged content of a file written and not closed, for Stop: waits until deadline for
-// room, then fails the entry with the bytes kept staged. Caller holds file.dataMutex.
-func (wb *WriteBehind) enqueueBy(file *FileINode, size int64, deadline time.Time) (uint64, error) {
+// Queues the staged content of a file written and not closed, waiting until deadline for room.
+// Past it, Stop (keep false) fails the entry with the bytes kept staged; a rename or an attribute
+// change (keep true), which may hold a directory lock, gets EBUSY with the entry unchanged.
+// Caller holds file.dataMutex.
+func (wb *WriteBehind) enqueueBy(file *FileINode, size int64, deadline time.Time, keep bool) (uint64, error) {
 	wb.mu.Lock()
 	defer wb.mu.Unlock()
 	e, err := wb.entryToStage(file)
@@ -296,6 +298,9 @@ func (wb *WriteBehind) enqueueBy(file *FileINode, size int64, deadline time.Time
 	}
 	p := e.path
 	for !e.counted && !wb.hasRoom(size) {
+		if time.Now().After(deadline) && keep {
+			return 0, syscall.EBUSY
+		}
 		if time.Now().After(deadline) {
 			e.staged++
 			// close returns this error, so it counts as reported; fsync and drains still fail.
@@ -464,7 +469,8 @@ func (wb *WriteBehind) publishGen(e *wbEntry, p string, base *Attrs, gen uint64,
 			e.state = wbLocal
 		}
 	}
-	if err != nil && inline {
+	// An unlink may have dropped e during the upload: its bytes are no longer the queue's.
+	if err != nil && inline && wb.entries[e.path] == e {
 		wb.count(e, size)
 	}
 	landed := err == nil && e.staged == gen
@@ -692,7 +698,7 @@ func (wb *WriteBehind) Stop(timeout time.Duration) ([]Unresolved, bool) {
 		}
 		if file.isDirty {
 			if size, err := file.stagedSize(); err == nil {
-				if _, err := wb.enqueueBy(file, size, deadline); err == nil {
+				if _, err := wb.enqueueBy(file, size, deadline, false); err == nil {
 					file.isDirty = false
 				}
 			}
@@ -837,7 +843,9 @@ func (wb *WriteBehind) cancelNew(p string) bool {
 	return true
 }
 
-// Queues the file's content when it was written and not closed.
+// Queues the file's content when it was written and not closed. Waits at most WriteBehindWait
+// for room, never uploads inline: a rename calls it under its directory's lock. Past the wait it
+// answers EBUSY and the file stays dirty, so the writer's close still uploads it.
 func (file *FileINode) queueIfDirty() error {
 	file.lockData()
 	defer file.unlockData()
@@ -848,7 +856,9 @@ func (file *FileINode) queueIfDirty() error {
 	if err != nil {
 		return err
 	}
+	if _, err = file.FileSystem.WB.enqueueBy(file, size, time.Now().Add(WriteBehindWait), true); err != nil {
+		return err
+	}
 	file.isDirty = false
-	_, err = file.FileSystem.WB.enqueue(file, size)
-	return err
+	return nil
 }

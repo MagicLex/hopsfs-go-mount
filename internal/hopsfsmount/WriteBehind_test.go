@@ -415,6 +415,65 @@ func TestWriteBehindClosesOnAFullQueueLand(t *testing.T) {
 	})
 }
 
+// A conflict met by a close that uploads inline is that close's error: HopsFS keeps theirs, ours
+// goes to the conflict file, and a drain names it.
+func TestWriteBehindInlineCloseConflict(t *testing.T) {
+	maxBytes := WriteBehindMaxBytes
+	WriteBehindMaxBytes = 1
+	t.Cleanup(func() { WriteBehindMaxBytes = maxBytes })
+	withWriteBehind(t, func(e *wbEnv) {
+		e.writeExternal("c.txt", "v1")
+		_, err := os.ReadFile(e.local("c.txt"))
+		require.NoError(t, err)
+		reached, release := e.hold("before-publish", "c.txt")
+		closed := make(chan error, 1)
+		go func() { closed <- os.WriteFile(e.local("c.txt"), []byte("ours"), 0644) }()
+		waitFor(t, reached)
+		e.writeExternal("c.txt", "theirs")
+		release()
+		assert.Error(t, <-closed, "the close returns the conflict")
+		assert.Equal(t, "theirs", e.readRemote("c.txt"))
+		conflicts := e.conflictFiles("c.txt")
+		require.Len(t, conflicts, 1)
+		assert.Equal(t, "ours", e.readRemote(conflicts[0]))
+		out := e.drain()
+		require.Len(t, out, 1)
+		assert.Contains(t, out[0].Error, "conflict")
+	})
+}
+
+// A rename of a file open and written, on a full queue, never uploads under the directory's lock:
+// it answers EBUSY within WriteBehindWait, and the writer's close still lands the file.
+func TestWriteBehindRenameOfADirtyFileOnAFullQueue(t *testing.T) {
+	maxFiles, wait := WriteBehindMaxFiles, WriteBehindWait
+	WriteBehindMaxFiles, WriteBehindWait = 1, time.Second
+	t.Cleanup(func() { WriteBehindMaxFiles, WriteBehindWait = maxFiles, wait })
+	withWriteBehind(t, func(e *wbEnv) {
+		reached, release := e.hold("before-publish", "other.txt")
+		var once sync.Once
+		releaseOnce := func() { once.Do(release) }
+		defer releaseOnce()
+		e.writeLocal("other.txt", "holds the only place in the queue")
+		waitFor(t, reached)
+
+		f, err := os.Create(e.local("r.txt"))
+		require.NoError(t, err)
+		_, err = f.WriteString("data")
+		require.NoError(t, err)
+		started := time.Now()
+		err = os.Rename(e.local("r.txt"), e.local("s.txt"))
+		assert.True(t, errors.Is(err, syscall.EBUSY), "rename on a full queue: %v", err)
+		assert.Less(t, time.Since(started), 10*time.Second)
+		_, err = os.Stat(e.local("other.txt"))
+		assert.NoError(t, err, "the directory answers once the rename returned")
+
+		releaseOnce()
+		require.NoError(t, f.Close())
+		assert.Empty(t, e.drain())
+		assert.Equal(t, "data", e.readRemote("r.txt"))
+	})
+}
+
 func TestWriteBehindStopFencesWrites(t *testing.T) {
 	withWriteBehind(t, func(e *wbEnv) {
 		f, err := os.Create(e.local("s.txt"))
