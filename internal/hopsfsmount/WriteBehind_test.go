@@ -370,28 +370,48 @@ func TestWriteBehindDiscardKeepsHopsFS(t *testing.T) {
 	})
 }
 
-func TestWriteBehindFullQueueFailsCloseWithinItsWait(t *testing.T) {
+// A file larger than the queue's bytes is uploaded by its own close, at once: before, the close
+// waited WriteBehindWait for room that could never come, failed with EIO, and the file never
+// reached HopsFS.
+func TestWriteBehindCloseOfAFileLargerThanTheQueueLands(t *testing.T) {
+	maxBytes, wait := WriteBehindMaxBytes, WriteBehindWait
+	WriteBehindMaxBytes, WriteBehindWait = 1024, 5*time.Second
+	t.Cleanup(func() { WriteBehindMaxBytes, WriteBehindWait = maxBytes, wait })
 	withWriteBehind(t, func(e *wbEnv) {
-		WriteBehindMaxFiles = 1
-		WriteBehindWait = time.Second
-		reached, release := e.hold("before-publish", "q1.txt")
-		e.writeLocal("q1.txt", "1")
-		waitFor(t, reached)
+		content := strings.Repeat("0123456789abcdef", 256)
 		started := time.Now()
-		f, err := os.Create(e.local("q2.txt"))
-		require.NoError(t, err)
-		_, err = f.WriteString("2")
-		require.NoError(t, err)
-		err = f.Close()
-		assert.Error(t, err, "close fails once the queue stays full past its wait")
-		assert.Less(t, time.Since(started), 10*time.Second)
-		b, err := os.ReadFile(e.local("q2.txt"))
-		require.NoError(t, err)
-		assert.Equal(t, "2", string(b), "the bytes stay staged")
-		release()
-		out := e.drain()
-		require.Len(t, out, 1)
-		assert.Equal(t, e.remote("q2.txt"), out[0].Path)
+		require.NoError(t, os.WriteFile(e.local("big.bin"), []byte(content), 0644), "close of a file larger than the queue")
+		assert.Less(t, time.Since(started), WriteBehindWait, "the close does not wait for room")
+		assert.Equal(t, content, e.readRemote("big.bin"), "on HopsFS when its close returns")
+		assert.Empty(t, e.drain())
+	})
+}
+
+// Files closed one after another while the queue is full each land through their own close:
+// before, each close past the queue's bytes failed with EIO and its file never reached HopsFS.
+func TestWriteBehindClosesOnAFullQueueLand(t *testing.T) {
+	maxBytes, wait := WriteBehindMaxBytes, WriteBehindWait
+	WriteBehindMaxBytes, WriteBehindWait = 3000, 5*time.Second
+	t.Cleanup(func() { WriteBehindMaxBytes, WriteBehindWait = maxBytes, wait })
+	withWriteBehind(t, func(e *wbEnv) {
+		part := func(i int) string { return strings.Repeat(string(rune('a'+i)), 2000) }
+		reached, release := e.hold("before-publish", "part.0")
+		var once sync.Once
+		releaseOnce := func() { once.Do(release) }
+		defer releaseOnce()
+		e.writeLocal("part.0", part(0))
+		waitFor(t, reached)
+
+		for i := 1; i <= 3; i++ {
+			name := fmt.Sprintf("part.%d", i)
+			require.NoError(t, os.WriteFile(e.local(name), []byte(part(i)), 0644), "close of %s on a full queue", name)
+			assert.Equal(t, part(i), e.readRemote(name), "%s is on HopsFS when its close returns", name)
+		}
+		releaseOnce()
+		assert.Empty(t, e.drain())
+		for i := 0; i <= 3; i++ {
+			assert.Equal(t, part(i), e.readRemote(fmt.Sprintf("part.%d", i)))
+		}
 	})
 }
 
