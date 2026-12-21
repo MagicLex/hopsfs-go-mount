@@ -291,14 +291,14 @@ func TestFailedTruncateByPathLeavesNoHandle(t *testing.T) {
 	})
 }
 
-// A full write-behind queue fails the truncate after the cut: EIO, no handle left, HopsFS
-// unchanged, and a retry lands.
+// A truncate on a full write-behind queue uploads the cut file itself: it is on HopsFS when the
+// truncate returns, with no handle left.
 func TestTruncateByPathOnAFullQueue(t *testing.T) {
-	maxFiles, wait := WriteBehindMaxFiles, WriteBehindWait
-	t.Cleanup(func() { WriteBehindMaxFiles, WriteBehindWait = maxFiles, wait })
+	maxFiles := WriteBehindMaxFiles
+	WriteBehindMaxFiles = 1
+	t.Cleanup(func() { WriteBehindMaxFiles = maxFiles })
 	withWriteBehind(t, func(e *wbEnv) {
 		e.writeExternal("q.txt", "0123456789")
-		WriteBehindMaxFiles, WriteBehindWait = 1, 300*time.Millisecond
 		reached, release := e.hold("before-publish", "other.txt")
 		var once sync.Once
 		releaseOnce := func() { once.Do(release) }
@@ -306,44 +306,37 @@ func TestTruncateByPathOnAFullQueue(t *testing.T) {
 		e.writeLocal("other.txt", "holds the only place in the queue")
 		waitFor(t, reached)
 
-		err := os.Truncate(e.local("q.txt"), 4)
-		assert.True(t, errors.Is(err, syscall.EIO), "truncate on a full queue: %v", err)
-		assert.Equal(t, 0, openHandles(e, "q.txt"))
-		staged, err := dirNodeChild(e, "q.txt").stagedSize()
-		require.NoError(t, err)
-		assert.Equal(t, int64(4), staged, "the staged copy is cut")
-		assert.Equal(t, "0123456789", e.readRemote("q.txt"))
-
-		releaseOnce()
-		WriteBehindMaxFiles, WriteBehindWait = maxFiles, wait
-		require.NoError(t, os.Truncate(e.local("q.txt"), 4))
-		assert.Empty(t, e.drain())
+		require.NoError(t, os.Truncate(e.local("q.txt"), 4), "truncate on a full queue")
 		assert.Equal(t, "0123", e.readRemote("q.txt"))
 		assert.Equal(t, 0, openHandles(e, "q.txt"))
+
+		releaseOnce()
+		assert.Empty(t, e.drain())
+		assert.Equal(t, "0123", e.readRemote("q.txt"))
 	})
 }
 
-// Refusals: a stopped mount, and a size write-behind can never queue. HopsFS keeps the file.
-func TestTruncateByPathRefusedBeforeItStarts(t *testing.T) {
+// A size past the queue's bytes lands through the truncate itself; a stopped mount refuses a
+// truncate, and HopsFS keeps the file.
+func TestTruncateByPathPastTheQueueAndOnAStoppedMount(t *testing.T) {
 	maxBytes := WriteBehindMaxBytes
+	WriteBehindMaxBytes = 100
 	t.Cleanup(func() { WriteBehindMaxBytes = maxBytes })
 	withWriteBehind(t, func(e *wbEnv) {
 		e.writeExternal("b.txt", "0123456789")
-		WriteBehindMaxBytes = 100
-		err := os.Truncate(e.local("b.txt"), 1000)
-		assert.True(t, errors.Is(err, syscall.EFBIG), "truncate past the queue's bytes: %v", err)
-		WriteBehindMaxBytes = maxBytes
+		want := "0123456789" + strings.Repeat("\x00", 990)
+		require.NoError(t, os.Truncate(e.local("b.txt"), 1000), "truncate past the queue's bytes")
+		assert.Equal(t, want, e.readRemote("b.txt"))
 
 		out, timedOut := e.fs.WB.Stop(30 * time.Second)
 		require.False(t, timedOut)
 		require.Empty(t, out)
-		err = os.Truncate(e.local("b.txt"), 4)
+		err := os.Truncate(e.local("b.txt"), 4)
 		assert.True(t, errors.Is(err, syscall.EROFS), "truncate on a stopped mount: %v", err)
-		assert.Equal(t, "0123456789", e.readRemote("b.txt"))
+		assert.Equal(t, want, e.readRemote("b.txt"))
 	})
 }
 
-// A truncate by path of a file whose upload is running, and of a new file HopsFS does not have
 // yet: the last size is what HopsFS gets.
 func TestTruncateByPathOfAFileNotLandedYet(t *testing.T) {
 	withWriteBehind(t, func(e *wbEnv) {

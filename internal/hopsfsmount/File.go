@@ -549,10 +549,6 @@ func (file *FileINode) truncateWithoutHandle(ctx context.Context, size int64) er
 		if err := wb.takeError(file.AbsolutePath()); err != nil {
 			return err
 		}
-		if size > WriteBehindMaxBytes {
-			// It could never be queued: the wait for room would end in a failed entry.
-			return syscall.EFBIG
-		}
 	}
 
 	file.lockFile()

@@ -21,7 +21,9 @@ import (
 
 // Write-behind: close returns once a file is staged on local disk, and a pool of workers
 // uploads it. fsync waits for the file's upload and is the durability point; Drain is the
-// handoff point for readers outside this mount.
+// handoff point for readers outside this mount. When the queue has no room for a file, its close
+// uploads it before returning, as a mount without write-behind does: a full queue slows a close,
+// it never fails one.
 //
 // Every upload is written to a hidden temp beside the file, its (fileId, length, mtime) read
 // there, then one rename publishes it: with no replace for a file HopsFS did not have, with
@@ -101,7 +103,7 @@ func NewWriteBehind(fs *FileSystem) *WriteBehind {
 	for i := 0; i < WriteBehindWorkers; i++ {
 		go wb.worker()
 	}
-	logger.Info(fmt.Sprintf("Write-behind on: %d workers, at most %d files and %d bytes pending, close waits at most %v for room",
+	logger.Info(fmt.Sprintf("Write-behind on: %d workers, at most %d files and %d bytes pending, a rename or unlink waits at most %v for them",
 		WriteBehindWorkers, WriteBehindMaxFiles, WriteBehindMaxBytes, WriteBehindWait), nil)
 	return wb
 }
@@ -216,26 +218,84 @@ func (wb *WriteBehind) localOnly(p string) bool {
 	return ok && e.base == nil && e.landed == 0
 }
 
-// Queues the staged content of file as a new generation and returns it. Waits at most
-// WriteBehindWait for room; past it the entry is failed with the bytes kept staged.
-// Caller holds file.dataMutex.
+// Queues the staged content of file as a new generation and returns it. With no room in the
+// queue, the caller uploads that generation itself before returning; an upload that fails or
+// conflicts returns EIO, the bytes kept staged. Caller holds file.dataMutex.
 func (wb *WriteBehind) enqueue(file *FileINode, size int64) (uint64, error) {
-	return wb.enqueueBy(file, size, time.Now().Add(WriteBehindWait))
+	wb.mu.Lock()
+	e, err := wb.entryToStage(file)
+	if err != nil {
+		wb.mu.Unlock()
+		return 0, err
+	}
+	if e.counted || wb.hasRoom(size) {
+		gen := wb.queueGen(e, size)
+		wb.mu.Unlock()
+		return gen, nil
+	}
+	// Only a worker or this caller uploads e: workers take queued entries, and e is not counted,
+	// so it is neither queued nor uploading; the caller's dataMutex keeps the next close waiting.
+	e.staged++
+	gen, p, base := e.staged, e.path, e.base
+	e.state = wbUploading
+	wb.mu.Unlock()
+	logger.Info("Write-behind queue full: this close uploads the file", logger.Fields{Operation: Flush, Path: p, Bytes: size})
+
+	tuple, landed, err := wb.publishGen(e, p, base, gen, true, size)
+	if landed {
+		// attrMu only, as releaseIfClean does: the caller holds dataMutex, which comes after fileMutex.
+		file.updateAttrs(func(a *Attrs) { a.Inode, a.Size, a.Mtime = tuple.Inode, tuple.Size, tuple.Mtime })
+	}
+	if err != nil {
+		return gen, syscall.EIO
+	}
+	return gen, nil
 }
 
-func (wb *WriteBehind) enqueueBy(file *FileINode, size int64, deadline time.Time) (uint64, error) {
-	wb.mu.Lock()
-	defer wb.mu.Unlock()
+// The entry a close or fsync of file stages a generation into. Caller holds wb.mu.
+func (wb *WriteBehind) entryToStage(file *FileINode) (*wbEntry, error) {
 	p := file.AbsolutePath()
 	if wb.heldByOther(p, file, Flush) {
-		return 0, syscall.EIO
+		return nil, syscall.EIO
 	}
 	e, ok := wb.entries[p]
 	if !ok {
 		e = &wbEntry{path: p, file: file, base: file.loadedBase, landed: 1, staged: 1}
 		wb.entries[p] = e
 	}
-	for !e.counted && (wb.files+1 > WriteBehindMaxFiles || wb.bytes+size > WriteBehindMaxBytes) {
+	return e, nil
+}
+
+// Caller holds wb.mu.
+func (wb *WriteBehind) hasRoom(size int64) bool {
+	return wb.files+1 <= WriteBehindMaxFiles && wb.bytes+size <= WriteBehindMaxBytes
+}
+
+// Queues a new generation of e. Caller holds wb.mu.
+func (wb *WriteBehind) queueGen(e *wbEntry, size int64) uint64 {
+	e.staged++
+	wb.count(e, size)
+	if e.state != wbQueued && e.state != wbUploading {
+		wb.queue = append(wb.queue, e)
+	}
+	if e.state != wbUploading {
+		e.state = wbQueued
+	}
+	wb.cond.Broadcast()
+	return e.staged
+}
+
+// Queues the staged content of a file written and not closed, for Stop: waits until deadline for
+// room, then fails the entry with the bytes kept staged. Caller holds file.dataMutex.
+func (wb *WriteBehind) enqueueBy(file *FileINode, size int64, deadline time.Time) (uint64, error) {
+	wb.mu.Lock()
+	defer wb.mu.Unlock()
+	e, err := wb.entryToStage(file)
+	if err != nil {
+		return 0, err
+	}
+	p := e.path
+	for !e.counted && !wb.hasRoom(size) {
 		if time.Now().After(deadline) {
 			e.staged++
 			// close returns this error, so it counts as reported; fsync and drains still fail.
@@ -247,16 +307,7 @@ func (wb *WriteBehind) enqueueBy(file *FileINode, size int64, deadline time.Time
 		}
 		wb.waitUntil(deadline)
 	}
-	e.staged++
-	wb.count(e, size)
-	if e.state != wbQueued && e.state != wbUploading {
-		wb.queue = append(wb.queue, e)
-	}
-	if e.state != wbUploading {
-		e.state = wbQueued
-	}
-	wb.cond.Broadcast()
-	return e.staged, nil
+	return wb.queueGen(e, size), nil
 }
 
 // Re-queues a failed entry's staged generation (fsync of a failed file). Caller holds wb.mu.
@@ -376,15 +427,33 @@ func (wb *WriteBehind) upload(e *wbEntry, base *Attrs) {
 	gen, p := e.staged, e.path
 	wb.mu.Unlock()
 
+	tuple, landed, _ := wb.publishGen(e, p, base, gen, false, 0)
+	file.unlockData()
+
+	if landed {
+		file.lockFile()
+		file.updateAttrs(func(a *Attrs) { a.Inode, a.Size, a.Mtime = tuple.Inode, tuple.Size, tuple.Mtime })
+		file.unlockFile()
+	}
+}
+
+// Publishes generation gen of e and records the outcome. inline: the caller's close uploads e
+// itself (enqueue), and size is its staged size. An inline upload that fails or conflicts is
+// counted against the queue as a failed one is, and its error counts as reported, since the
+// close returns it. Returns whether gen landed and is the last generation, and the
+// error a close returns. Caller holds file.dataMutex.
+func (wb *WriteBehind) publishGen(e *wbEntry, p string, base *Attrs, gen uint64, inline bool, size int64) (Attrs, bool, error) {
+	file := e.file
 	tuple, conflictPath, err := wb.publish(file, p, base, gen)
 
 	wb.mu.Lock()
 	switch {
 	case err != nil:
-		e.state, e.err, e.reported = wbFailed, err, false
+		e.state, e.err, e.reported = wbFailed, err, inline
 		logger.Error("Write-behind upload failed: the file stays staged", logger.Fields{Operation: Flush, Path: e.path, Error: err})
 	case conflictPath != "":
-		e.state, e.err, e.reported, e.conflictPath = wbConflict, fmt.Errorf("conflict: HopsFS has another version, ours is in %s", conflictPath), false, conflictPath
+		e.state, e.err, e.reported, e.conflictPath = wbConflict, fmt.Errorf("conflict: HopsFS has another version, ours is in %s", conflictPath), inline, conflictPath
+		err = e.err
 		logger.Error("Write-behind conflict: HopsFS keeps the other version", logger.Fields{Operation: Flush, Path: e.path, To: conflictPath})
 	default:
 		e.landed, e.base = gen, &tuple
@@ -395,7 +464,10 @@ func (wb *WriteBehind) upload(e *wbEntry, base *Attrs) {
 			e.state = wbLocal
 		}
 	}
-	landed := err == nil && conflictPath == "" && e.staged == gen
+	if err != nil && inline {
+		wb.count(e, size)
+	}
+	landed := err == nil && e.staged == gen
 	if landed {
 		wb.uncount(e)
 	}
@@ -406,13 +478,7 @@ func (wb *WriteBehind) upload(e *wbEntry, base *Attrs) {
 		file.loadedBase = &tuple
 		wb.releaseIfClean(file, e)
 	}
-	file.unlockData()
-
-	if landed {
-		file.lockFile()
-		file.updateAttrs(func(a *Attrs) { a.Inode, a.Size, a.Mtime = tuple.Inode, tuple.Size, tuple.Mtime })
-		file.unlockFile()
-	}
+	return tuple, landed, err
 }
 
 // Drops a landed entry whose file is not being written, and releases the staging file the way
