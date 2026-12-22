@@ -72,7 +72,7 @@ func reserveLikeTheAccessor(connector *MockHdfsAccessor) (takeUp func()) {
 func failOnExtraConnector(t *testing.T, mockCtrl *gomock.Controller) FileSystemOption {
 	extra := NewMockHdfsAccessor(mockCtrl)
 	extra.EXPECT().TryReserve().Return(true).AnyTimes()
-	extra.EXPECT().OpenRead(gomock.Any()).Return(&MockReadSeekCloserWithPseudoRandomContent{FileSize: 5, ReaderStats: &ReaderStats{}}, nil).AnyTimes()
+	extra.EXPECT().OpenRead(gomock.Any(), gomock.Any()).Return(&MockReadSeekCloserWithPseudoRandomContent{FileSize: 5, ReaderStats: &ReaderStats{}}, nil).AnyTimes()
 	extra.EXPECT().StatFs().Return(FsInfo{}, nil).AnyTimes()
 	return WithExtraConnectors(1, func() (HdfsAccessor, error) {
 		t.Error("a connector was added while the only one was reserved by a request that had not called it")
@@ -93,7 +93,7 @@ func TestOpenThroughTheStagingCacheTakesOneConnector(t *testing.T) {
 	mockClock := &MockClock{}
 	connector := NewMockHdfsAccessor(mockCtrl)
 	takeUp := reserveLikeTheAccessor(connector)
-	connector.EXPECT().OpenRead("/cached").DoAndReturn(func(string) (ReadSeekCloser, error) {
+	connector.EXPECT().OpenRead("/cached", gomock.Any()).DoAndReturn(func(string, uint64) (ReadSeekCloser, error) {
 		takeUp()
 		return &MockReadSeekCloserWithPseudoRandomContent{FileSize: 5, ReaderStats: &ReaderStats{}}, nil
 	})
