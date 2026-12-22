@@ -56,7 +56,7 @@ func connectBackend(t testing.TB) HdfsAccessor {
 // uniqueBackendBase returns a unique HopsFS path for test isolation. Each test
 // gets its own subtree so concurrent runs and prior failures cannot interfere.
 func uniqueBackendBase(prefix string) string {
-	return fmt.Sprintf("/tmp_e2e_vd/%s_%d_%d", prefix, time.Now().UnixNano(), rand.Int63())
+	return fmt.Sprintf("%s/tmp_e2e_vd/%s_%d_%d", strings.TrimSuffix(testRoot(), "/"), prefix, time.Now().UnixNano(), rand.Int63())
 }
 
 // ensureBackendDir creates fullPath in the backend, building parent directories
@@ -66,8 +66,8 @@ func uniqueBackendBase(prefix string) string {
 // calls within the same subtree pass "" to avoid duplicate cleanup hooks.
 func ensureBackendDir(t testing.TB, accessor HdfsAccessor, fullPath string, cleanupRoot string) {
 	t.Helper()
-	// Ensure /tmp_e2e_vd exists (best-effort, ignore error).
-	_ = accessor.Mkdir("/tmp_e2e_vd", 0755)
+	// Ensure tmp_e2e_vd exists (best-effort, ignore error).
+	_ = accessor.Mkdir(filepath.Join(testRoot(), "tmp_e2e_vd"), 0755)
 
 	parts := strings.Split(strings.TrimPrefix(fullPath, "/"), "/")
 	current := ""

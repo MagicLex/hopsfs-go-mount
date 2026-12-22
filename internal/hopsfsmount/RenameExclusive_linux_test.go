@@ -108,11 +108,11 @@ func TestRenameNoReplaceAcrossMounts(t *testing.T) {
 				}
 				// Cleaned up on the backend: when B won, mount A still has the destination as
 				// absent from its lookup, so a remove through A may not reach the namenode.
-				if err := hdfsAccessor.Remove("/" + dstName); err != nil {
+				if err := hdfsAccessor.Remove(filepath.Join(testRoot(), dstName)); err != nil {
 					t.Fatalf("round %d: remove %s: %v", round, dstName, err)
 				}
 				for _, src := range []string{srcA, srcB} {
-					if err := hdfsAccessor.Remove("/" + filepath.Base(src)); err != nil && !errors.Is(err, unix.ENOENT) {
+					if err := hdfsAccessor.Remove(filepath.Join(testRoot(), filepath.Base(src))); err != nil && !errors.Is(err, unix.ENOENT) {
 						t.Fatalf("round %d: remove %s: %v", round, src, err)
 					}
 				}
@@ -161,7 +161,7 @@ func TestCreateExclusiveAcrossMounts(t *testing.T) {
 					t.Fatalf("round %d: %d creates of %s won", round, winners, name)
 				}
 				// On the backend, for the same reason as in TestRenameNoReplaceAcrossMounts.
-				if err := hdfsAccessor.Remove("/" + name); err != nil {
+				if err := hdfsAccessor.Remove(filepath.Join(testRoot(), name)); err != nil {
 					t.Fatalf("round %d: remove %s: %v", round, name, err)
 				}
 			}
@@ -181,7 +181,7 @@ func TestRenameOntoNonEmptyDirectoryIsENOTEMPTY(t *testing.T) {
 		mkdir(t, dst)
 		// The child is created on the backend, not through the mount: neither the kernel nor the
 		// mount knows the destination is not empty, so ENOTEMPTY can only come from the namenode.
-		w, err := hdfsAccessor.CreateFile("/"+dstName+"/file", 0644, false)
+		w, err := hdfsAccessor.CreateFile(filepath.Join(testRoot(), dstName, "file"), 0644, false)
 		if err != nil {
 			t.Fatalf("create in %s on the backend: %v", dstName, err)
 		}

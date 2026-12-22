@@ -26,9 +26,17 @@ func uniqueTestName(prefix string) string {
 	return fmt.Sprintf("%s_%d_%d", prefix, time.Now().UnixNano(), rand.Int63())
 }
 
+// testRoot is the HopsFS directory the tests write in: HOPSFS_TEST_DIR, or the root of HopsFS when
+// that is not set, which only a superuser may write.
+func testRoot() string {
+	return filepath.Join("/", os.Getenv("HOPSFS_TEST_DIR"))
+}
+
+// uniqueTestPath names a new entry of testRoot, by its path in a mount withMount made of "/" and by
+// its HopsFS path.
 func uniqueTestPath(mountPoint, prefix string) (string, string) {
 	name := uniqueTestName(prefix)
-	return filepath.Join(mountPoint, name), "/" + name
+	return filepath.Join(mountPoint, name), filepath.Join(testRoot(), name)
 }
 
 func uniqueTempPath(prefix string) string {
@@ -736,7 +744,7 @@ func TestMountSubDir(t *testing.T) {
 	dirs := 5
 	filesPdir := 3
 	rootName := uniqueTestName("mount-subdir")
-	rootHDFSPath := "/" + rootName
+	rootHDFSPath := filepath.Join(testRoot(), rootName)
 	withMount(t, "/", DelaySyncUntilClose, func(mountPoint string, hdfsAccessor HdfsAccessor) {
 		//create some directories and files
 		rootDir := filepath.Join(mountPoint, rootName)
@@ -798,14 +806,14 @@ func TestMountSubDir(t *testing.T) {
 // perform lots of seek operations on large files
 func TestSeekLargeFile(t *testing.T) {
 	diskSeekTestFile := uniqueTempPath("diskSeekTestLargeFile")
-	dfsSeekTestFile := "/" + uniqueTestName("dfsSeekTestLargeFile")
+	dfsSeekTestFile := filepath.Join(testRoot(), uniqueTestName("dfsSeekTestLargeFile"))
 	seekTest(t, 10000000 /*numbers in the file*/, diskSeekTestFile, dfsSeekTestFile)
 }
 
 // perform lots of seek operations on small files
 func TestSeekSmallFile(t *testing.T) {
 	diskSeekTestFile := uniqueTempPath("diskSeekTestSmallFile")
-	dfsSeekTestFile := "/" + uniqueTestName("dfsSeekTestSmallFile")
+	dfsSeekTestFile := filepath.Join(testRoot(), uniqueTestName("dfsSeekTestSmallFile"))
 	seekTest(t, 10000 /*numbers in the file*/, diskSeekTestFile, dfsSeekTestFile)
 }
 
@@ -1154,9 +1162,15 @@ func initTestProcess(t testing.TB) {
 	}
 }
 
+// withMount runs fn on a mount of srcDir. For the root of HopsFS, mntPath is testRoot in the mount.
 func withMount(t testing.TB, srcDir string, delaySyncUntilClose bool, fn func(mntPath string, hdfsAccessor HdfsAccessor)) {
 	t.Helper()
-	withMountAndPrefixes(t, srcDir, delaySyncUntilClose, []string{"*"}, fn)
+	withMountAndPrefixes(t, srcDir, delaySyncUntilClose, []string{"*"}, func(mntPath string, hdfsAccessor HdfsAccessor) {
+		if srcDir == "/" {
+			mntPath = filepath.Join(mntPath, testRoot())
+		}
+		fn(mntPath, hdfsAccessor)
+	})
 }
 
 func withMountAndPrefixes(t testing.TB, srcDir string, delaySyncUntilClose bool, allowedPrefixes []string, fn func(mntPath string, hdfsAccessor HdfsAccessor)) {
