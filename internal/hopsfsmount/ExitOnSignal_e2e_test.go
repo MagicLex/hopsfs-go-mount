@@ -4,7 +4,6 @@ package hopsfsmount
 
 import (
 	"bufio"
-	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -15,7 +14,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -29,28 +27,23 @@ const exitTestBound = 5 * time.Second
 type mountProcess struct {
 	cmd    *exec.Cmd
 	dir    string
-	output *lockedBuffer
+	output mountOutput
 	done   chan struct{}
 	err    error
 }
 
-// lockedBuffer takes the process's stdout and stderr: os/exec writes it from
-// its own goroutine until Wait returns, and a test reads it at any time.
-type lockedBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
+// mountOutput is the path of the file that takes the process's stdout and
+// stderr. With a pipe into this process, a test that forks can hang: the fork
+// holds this process until the mount answers, and the mount waits for room in
+// the pipe.
+type mountOutput string
 
-func (b *lockedBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.Write(p)
-}
-
-func (b *lockedBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.String()
+func (o mountOutput) String() string {
+	b, err := os.ReadFile(string(o))
+	if err != nil {
+		return err.Error()
+	}
+	return string(b)
 }
 
 // buildMountBinary returns HOPSFS_MOUNT_BIN when set (a host without a Go
@@ -80,7 +73,7 @@ func startMountProcess(t *testing.T, bin string, srcDir string, env []string) *m
 	if err != nil {
 		t.Fatalf("%v", err)
 	}
-	p := &mountProcess{dir: t.TempDir(), output: &lockedBuffer{}, done: make(chan struct{})}
+	p := &mountProcess{dir: t.TempDir(), output: mountOutput(filepath.Join(t.TempDir(), "mount.log")), done: make(chan struct{})}
 	p.cmd = exec.Command(bin,
 		"-logLevel", "info",
 		"-stageDir", t.TempDir(),
@@ -94,8 +87,13 @@ func startMountProcess(t *testing.T, bin string, srcDir string, env []string) *m
 	if env != nil {
 		p.cmd.Env = append(os.Environ(), env...)
 	}
-	p.cmd.Stdout = p.output
-	p.cmd.Stderr = p.output
+	output, err := os.Create(string(p.output))
+	if err != nil {
+		t.Fatalf("%v", err)
+	}
+	defer output.Close()
+	p.cmd.Stdout = output
+	p.cmd.Stderr = output
 	if err := p.cmd.Start(); err != nil {
 		t.Fatalf("start of the mount binary failed: %v", err)
 	}
