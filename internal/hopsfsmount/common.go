@@ -23,6 +23,7 @@ func ChmodOp(cache *attrCache, fileSystem *FileSystem, path string, req *fuse.Se
 	if err != nil {
 		return err
 	} else {
+		cache.changing()
 		cache.updateAttrs(func(attrs *Attrs) { attrs.Mode = req.Mode })
 		resp.Attr.Mode = req.Mode
 		return nil
@@ -66,6 +67,7 @@ func SetAttrChownOp(cache *attrCache, fileSystem *FileSystem, path string, req *
 		return err
 	}
 
+	cache.changing()
 	cache.updateAttrs(func(attrs *Attrs) {
 		if req.Valid.Uid() {
 			attrs.Uid = req.Uid

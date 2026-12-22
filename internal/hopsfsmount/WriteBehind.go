@@ -475,6 +475,7 @@ func (wb *WriteBehind) publishGen(e *wbEntry, p string, base *Attrs, gen uint64,
 
 	if landed {
 		file.loadedBase = &tuple
+		file.changing()
 		file.landed(tuple, stagedMtime)
 		wb.releaseIfClean(file, e)
 	}
@@ -533,7 +534,7 @@ func (wb *WriteBehind) publish(file *FileINode, p string, base *Attrs, gen uint6
 			return Attrs{}, "", err
 		}
 		if err == syscall.ENOENT || !sameVersion(current, *base) {
-			return wb.toConflict(p, temp, tuple, gen)
+			return wb.toConflict(file, p, temp, tuple, gen)
 		}
 		if err := wb.fs.getDFSConnector().Rename2(temp, p, hdfs.RENAME_OPTION_NONE); err != nil {
 			return Attrs{}, "", err
@@ -547,16 +548,18 @@ func (wb *WriteBehind) publish(file *FileINode, p string, base *Attrs, gen uint6
 			if current, statErr := wb.fs.getDFSConnector().Stat(p); statErr == nil && sameVersion(current, tuple) {
 				return tuple, "", nil
 			}
-			return wb.toConflict(p, temp, tuple, gen)
+			return wb.toConflict(file, p, temp, tuple, gen)
 		}
 		return Attrs{}, "", err
 	}
 	return tuple, "", nil
 }
 
-func (wb *WriteBehind) toConflict(p, temp string, tuple Attrs, gen uint64) (Attrs, string, error) {
+func (wb *WriteBehind) toConflict(file *FileINode, p, temp string, tuple Attrs, gen uint64) (Attrs, string, error) {
 	conflict := fmt.Sprintf("%s.conflict-%s-%d", p, wb.fs.Clock.Now().UTC().Format("20060102T150405.000Z"), gen)
-	if err := wb.fs.getDFSConnector().Rename2(temp, conflict, hdfs.RENAME_NOREPLACE); err != nil {
+	err := wb.fs.getDFSConnector().Rename2(temp, conflict, hdfs.RENAME_NOREPLACE)
+	file.conflictFileMade(conflict)
+	if err != nil {
 		return Attrs{}, "", fmt.Errorf("conflict on %s, and moving ours to %s failed: %w", p, conflict, err)
 	}
 	return tuple, conflict, nil
@@ -797,14 +800,14 @@ func (wb *WriteBehind) renamed(oldPath, newPath string) {
 	}
 }
 
-// Files under dir that HopsFS does not have yet, for directory listings.
-func (wb *WriteBehind) newChildren(dir string) []*wbEntry {
+// Names of the files under dir that HopsFS does not have yet, for directory listings.
+func (wb *WriteBehind) newChildren(dir string) []string {
 	wb.mu.Lock()
 	defer wb.mu.Unlock()
-	var out []*wbEntry
+	var out []string
 	for p, e := range wb.entries {
 		if path.Dir(p) == dir && e.base == nil && e.landed == 0 {
-			out = append(out, e)
+			out = append(out, path.Base(p))
 		}
 	}
 	return out

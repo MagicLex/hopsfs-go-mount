@@ -250,6 +250,7 @@ func (dir *VirtualDirINode) ensureSyntheticDirectoryChild(operation string, relP
 // that produces backend paths from config, not the parent-walk version on baseDirNode that would
 // produce mount-side paths for synthetic roots.
 func (dir *VirtualDirINode) statInodeInHopsFS(operation, name string, attrs *Attrs) (fs.Node, error) {
+	asked := dir.markAbsent()
 	a, err := dir.FileSystem.getDFSConnector().Stat(path.Join(dir.AbsolutePath(), name))
 	if err != nil {
 		logger.Info("Stat failed on backend", logger.Fields{Operation: operation, Path: path.Join(dir.AbsolutePath(), name), Error: err})
@@ -259,7 +260,7 @@ func (dir *VirtualDirINode) statInodeInHopsFS(operation, name string, attrs *Att
 		}
 		dir.removeChildInode(operation, name)
 		if err == syscall.ENOENT {
-			dir.addNegativeCacheEntry(name)
+			dir.addNegativeCacheEntry(name, asked)
 		}
 		return nil, err
 	}

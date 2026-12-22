@@ -69,6 +69,7 @@ func handleControl(filesystem *FileSystem, c net.Conn) {
 	}
 	wb := filesystem.WB
 	if wb == nil || len(fields) == 0 {
+		filesystem.forgetAbsentNames()
 		reply(64, nil, "write-behind is off, or no command")
 		return
 	}
@@ -95,6 +96,9 @@ func handleControl(filesystem *FileSystem, c net.Conn) {
 			}
 			out, timedOut = wb.Drain(prefix, timeout)
 		}
+		// Landed or not, and before the reply: whoever drains lets another client write next, or
+		// has just had one do so.
+		filesystem.forgetAbsentNames()
 		code := 0
 		if timedOut {
 			code = 2

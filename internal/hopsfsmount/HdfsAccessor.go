@@ -319,7 +319,14 @@ func (dfs *HdfsAccessorImpl) attrsFromFileInfo(fileInfo os.FileInfo) Attrs {
 		}
 	}
 
+	entries := int32(-1)
+	if status, ok := fi.Sys().(interface{ GetChildrenNum() int32 }); ok && fileInfo.IsDir() {
+		entries = status.GetChildrenNum()
+	}
+
 	return Attrs{
+		Entries:      max(int(entries), 0),
+		EntriesKnown: entries >= 0,
 		Inode:        fi.FileId(),
 		Name:         fileInfo.Name(),
 		Mode:         mode,

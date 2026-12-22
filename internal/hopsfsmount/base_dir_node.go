@@ -26,6 +26,15 @@ type baseDirNode struct {
 	// stat. Lock order: dirMutex, then a name lock, then childrenMutex.
 	dirMutex  sync.RWMutex
 	nameLocks [32]sync.Mutex
+	listMutex sync.Mutex // one listing for a lookup at a time; taken after a name lock
+
+	// Guarded by childrenMutex (known_names.go).
+	known         *knownNames     // nil: no listing answers for absent names
+	changed       map[string]bool // while a listing runs: names that left the cache; true: changed on HopsFS
+	absences      int             // names HopsFS did not have, since the last listing
+	appeared      uint64          // raised when a name may have appeared on HopsFS with no node here
+	negativeDrain uint64          // FileSystem.drains the negative cache was filled under
+	unlistable    bool            // HopsFS refused the user a listing
 	trackedNode
 }
 
@@ -65,8 +74,9 @@ func (dir *baseDirNode) getChildInode(operation, name string) fs.Node {
 }
 
 // deleteChildLocked removes name and releases the map once it is empty: a Go
-// map keeps its buckets after its entries are deleted.
+// map keeps its buckets after its entries are deleted. HopsFS may still have name.
 func (dir *baseDirNode) deleteChildLocked(name string) {
+	dir.nameChangedLocked(name, false)
 	delete(dir.children, name)
 	if len(dir.children) == 0 {
 		dir.children = nil
@@ -79,6 +89,7 @@ func (dir *baseDirNode) removeChildInode(operation, name string) {
 	dir.lockChildrenMutex()
 	defer dir.unlockChildrenMutex()
 
+	dir.nameChangedLocked(name, true)
 	if node, ok := dir.children[name]; ok {
 		dir.deleteChildLocked(name)
 		if tn := trackedOf(node); tn != nil {
@@ -114,12 +125,16 @@ func (dir *baseDirNode) hasChild(name string, node fs.Node) bool {
 //
 // listed marks a call from a directory listing, whose entries the kernel has
 // not asked for. A node it creates is unreferenced, and when the mount already
-// holds as many of those as it may, no node is created and nil is returned.
+// holds as many of those as it may, no node is created and nil is returned. A
+// name that changed on HopsFS since the listing began keeps what it has.
 func (dir *baseDirNode) addOrUpdateChild(parent Pather, name string, attrs Attrs, listed bool) fs.Node {
 	tracker := dir.FileSystem.tracker
 	dir.lockChildrenMutex()
 	defer dir.unlockChildrenMutex()
 
+	if listed && dir.changed[name] {
+		return dir.children[name]
+	}
 	isDir := attrs.Mode&os.ModeDir != 0
 	if node, ok := dir.children[name]; ok {
 		switch n := node.(type) {
@@ -187,6 +202,10 @@ func (dir *baseDirNode) checkNegativeCache(operation, name string) bool {
 	if dir.negativeCache == nil {
 		return false
 	}
+	if dir.negativeDrain != dir.FileSystem.drains.Load() {
+		dir.negativeCache = nil
+		return false
+	}
 
 	expiry, ok := dir.negativeCache[name]
 	if !ok {
@@ -202,14 +221,19 @@ func (dir *baseDirNode) checkNegativeCache(operation, name string) bool {
 	return true
 }
 
-// addNegativeCacheEntry adds a name to the negative cache with TTL = CacheAttrsTimeDuration.
+// addNegativeCacheEntry adds a name to the negative cache with TTL = CacheAttrsTimeDuration,
+// unless a drain, or a name that appeared, came since asked was taken: the answer is older.
 // Must NOT hold childrenMutex when calling this.
-func (dir *baseDirNode) addNegativeCacheEntry(name string) {
+func (dir *baseDirNode) addNegativeCacheEntry(name string, asked absentMark) {
 	dir.lockChildrenMutex()
 	defer dir.unlockChildrenMutex()
 
-	if dir.negativeCache == nil || len(dir.negativeCache) >= maxNegativeCacheEntries {
+	if drains := dir.FileSystem.drains.Load(); asked != (absentMark{drains, dir.appeared}) {
+		return
+	}
+	if dir.negativeCache == nil || dir.negativeDrain != asked.drains || len(dir.negativeCache) >= maxNegativeCacheEntries {
 		dir.negativeCache = make(map[string]time.Time)
+		dir.negativeDrain = asked.drains
 	}
 
 	dir.negativeCache[name] = dir.FileSystem.Clock.Now().Add(CacheAttrsTimeDuration)
@@ -292,6 +316,7 @@ func refreshAttrsFromParent(cache *attrCache, self fs.Node, operation string) er
 		}
 		// A rename of self can have filed another node under name since,
 		// which this answer is not about.
+		dir.nameChanged(name)
 		if dir.removeChildIfSame(name, self) {
 			if tn := trackedOf(self); tn != nil {
 				dir.FileSystem.tracker.retire(tn)
@@ -299,6 +324,7 @@ func refreshAttrsFromParent(cache *attrCache, self fs.Node, operation string) er
 		}
 		return err
 	}
+	dir.nameChanged(name)
 	if a.Mode.IsDir() != cache.attrs().Mode.IsDir() {
 		dir.removeChildIfSame(name, self)
 	}

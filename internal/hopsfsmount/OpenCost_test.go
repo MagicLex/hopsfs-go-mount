@@ -10,6 +10,7 @@ package hopsfsmount
 import (
 	"context"
 	"os"
+	"path"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -21,8 +22,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// countingAccessor passes every call to the real accessor and counts Stat and OpenRead per path
-// and the bytes read from HopsFS. onStat, when set, runs before each Stat.
+// countingAccessor passes every call to the real accessor and counts Stat, OpenRead and ReadDir
+// per path and the bytes read from HopsFS. onStat, when set, runs before each Stat; onListed runs
+// once a ReadDir has its answer, before the mount gets it.
 type countingAccessor struct {
 	HdfsAccessor
 	mu        sync.Mutex
@@ -30,6 +32,41 @@ type countingAccessor struct {
 	opens     map[string]int
 	bytesRead atomic.Int64
 	onStat    func(path string)
+	lists     map[string]int
+	onListed  func(path string)
+}
+
+func (c *countingAccessor) ReadDir(p string) ([]Attrs, error) {
+	attrs, err := c.HdfsAccessor.ReadDir(p)
+	c.mu.Lock()
+	if c.lists == nil {
+		c.lists = map[string]int{}
+	}
+	c.lists[p]++
+	hook := c.onListed
+	c.mu.Unlock()
+	if hook != nil {
+		hook(p)
+	}
+	return attrs, err
+}
+
+func (c *countingAccessor) hook(onStat, onListed func(path string)) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.onStat, c.onListed = onStat, onListed
+}
+
+// in counts the stats of names directly in dir, and the listings of dir.
+func (c *countingAccessor) in(dir string) (stats, lists int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for p, n := range c.stats {
+		if path.Dir(p) == dir {
+			stats += n
+		}
+	}
+	return stats, c.lists[dir]
 }
 
 func (c *countingAccessor) Stat(p string) (Attrs, error) {

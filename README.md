@@ -43,6 +43,8 @@ Options:
         HopsFS groupname
   -hopsFSUserName string
         HopsFS username
+  -knownNamesMaxEntries int
+        Largest directory whose listing answers lookups of names it does not hold, for cacheAttrsTimeSecs. The mount lists such a directory by itself at the second absent name asked for in it. Up to 1000 entries a listing takes about as long as two stats. -1 turns this off (default 1000)
   -lazy
         Allows to mount HopsFS filesystem before HopsFS is available
   -namenodeDialTimeout duration
@@ -168,6 +170,20 @@ Every minute the mount logs its node counts at INFO:
 ```
 Nodes: unreferenced=0 files=1204 dirs=87 heapLive=48211456 heapLimit=697932185 evicting=false refusing=false refused=0 forgotten=3020 fileEvictions=0 outOfMemory=0
 ```
+
+Lookups of names that do not exist
+----------------------------------
+
+A program that creates files asks for each name first, and each question is a
+call to the namenode. A directory of at most `-knownNamesMaxEntries` (1000)
+entries is listed once instead, at the second absent name asked for in it, and
+that listing answers every other absent name for `-cacheAttrsTimeSecs` (5),
+counted from its start. A listing a program asks for (`ls`) serves the same way.
+
+A file another client adds is therefore found at most `-cacheAttrsTimeSecs`
+later, also under a name nobody asked for before. The mount's own changes do not
+extend that time. A `drain` or `stop` on the control socket ends every such
+answer at once.
 
 Virtual Directories
 -------------------

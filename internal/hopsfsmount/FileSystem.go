@@ -20,6 +20,7 @@ import (
 	"os"
 	"os/exec"
 	"sync"
+	"sync/atomic"
 )
 
 type FileSystem struct {
@@ -45,6 +46,7 @@ type FileSystem struct {
 	tracker                   *nodeTracker    // which nodes the kernel holds, and removal of the others
 	root                      *DirINode       // the root the server walks; the control socket walks the same tree
 	rootOnce                  sync.Once
+	drains                    atomic.Uint64 // raised by each drain: no "not found" from before it holds
 }
 
 // Verify that *FileSystem implements necesary FUSE interfaces

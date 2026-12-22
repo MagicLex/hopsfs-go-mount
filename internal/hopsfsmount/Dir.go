@@ -118,8 +118,16 @@ func (dir *DirINode) LookupInt(opName string, name string) (fs.Node, error) {
 		return nil, syscall.ENOENT
 	}
 
+	if dir.knownAbsent(name) {
+		return nil, syscall.ENOENT
+	}
+
 	if dir.FileSystem.tracker.refusesNewNodes() {
 		return nil, syscall.ENOMEM
+	}
+
+	if dir.absentByListing(name) {
+		return nil, syscall.ENOENT
 	}
 
 	var attrs Attrs
@@ -143,7 +151,16 @@ func (dir *DirINode) ReadDirAll(ctx context.Context) ([]fuse.Dirent, error) {
 		return nil, syscall.ENOMEM
 	}
 
+	// Taken before the listing: a file that lands during it is in one of the two.
+	wb := dir.FileSystem.WB
+	var newNames []string
+	if wb != nil {
+		newNames = wb.newChildren(absolutePath)
+	}
+
+	l := dir.beginListing()
 	allAttrs, err := dir.FileSystem.getDFSConnector().ReadDir(absolutePath)
+	defer func() { dir.endListing(l, allAttrs, err) }()
 	if err != nil {
 		logger.Warn("Failed to list DFS directory", logger.Fields{Operation: ReadDir, Path: absolutePath, Error: err})
 		return nil, err
@@ -153,7 +170,6 @@ func (dir *DirINode) ReadDirAll(ctx context.Context) ([]fuse.Dirent, error) {
 	// A node the listing makes and the kernel never looks up is dropped then.
 	listingExpires := dir.FileSystem.Clock.Now().Add(CacheListingAttrsDuration)
 
-	wb := dir.FileSystem.WB
 	entries := make([]fuse.Dirent, 0, len(allAttrs))
 	listed := make(map[string]bool, len(allAttrs))
 	for _, a := range allAttrs {
@@ -174,11 +190,9 @@ func (dir *DirINode) ReadDirAll(ctx context.Context) ([]fuse.Dirent, error) {
 			}
 		}
 	}
-	if wb != nil {
-		for _, e := range wb.newChildren(absolutePath) {
-			if name := path.Base(e.path); !listed[name] {
-				entries = append(entries, fuse.Dirent{Name: name, Type: fuse.DT_File})
-			}
+	for _, name := range newNames {
+		if !listed[name] {
+			entries = append(entries, fuse.Dirent{Name: name, Type: fuse.DT_File})
 		}
 	}
 
@@ -225,6 +239,7 @@ func (dir *DirINode) Mkdir(ctx context.Context, req *fuse.MkdirRequest) (fs.Node
 	err = dir.FileSystem.getDFSConnector().MkdirWithGroup(targetPath, req.Mode, groupName)
 	if err != nil {
 		logger.Info("mkdir failed", logger.Fields{Operation: Mkdir, Path: targetPath, Error: err})
+		dir.nameAppeared(req.Name) // it may have run, or another client made it
 		return nil, err
 	}
 	logger.Debug("mkdir successful with group", logger.Fields{Operation: Mkdir, Path: targetPath, Group: groupName})
@@ -369,11 +384,13 @@ func (dir *DirINode) Remove(ctx context.Context, req *fuse.RemoveRequest) error 
 			return err
 		}
 	}
+	asked := dir.markAbsent()
 	err := dir.FileSystem.getDFSConnector().Remove(targetPath)
 	if err == nil {
 		dir.entriesChanged.Store(true)
 		dir.removeChildInode(Remove, req.Name)
-		dir.addNegativeCacheEntry(req.Name)
+		dir.nameRemoved(req.Name)
+		dir.addNegativeCacheEntry(req.Name, asked)
 		if StagingCache != nil {
 			StagingCache.Remove(targetPath)
 		}
@@ -534,7 +551,9 @@ func (srcParent *DirINode) renameInt(operationName, oldName, newName string, dst
 		}
 	}
 
+	asked := srcParent.markAbsent()
 	if err := srcParent.FileSystem.getDFSConnector().Rename2(oldPath, newPath, options); err != nil {
+		dstDir.nameAppeared(newName) // it may have run, or another client made it
 		logger.Error("Rename failed at the backend", logger.Fields{Operation: operationName, From: oldPath, To: newPath, Error: err})
 		return err
 	}
@@ -553,13 +572,14 @@ func (srcParent *DirINode) renameInt(operationName, oldName, newName string, dst
 		// Not removeChildInode: the node lives on under its new name.
 		srcParent.removeChildIfSame(oldName, srcInode)
 	}
-	srcParent.addNegativeCacheEntry(oldName)
+	srcParent.nameRemoved(oldName)
+	srcParent.addNegativeCacheEntry(oldName, asked)
 
 	// Destination side: newName now exists at dstDir.
 	if dstInode != nil {
 		dstDir.removeChildInode(Rename, newName)
 	}
-	dstDir.removeNegativeCacheEntry(newName)
+	dstDir.nameAppeared(newName)
 
 	// Re-parent the cached inode if we had one. Type switches fall through silently for
 	// nil srcInode and for *VirtualDirINode (never the src of a real rename — VirtualDirINode.Rename
@@ -611,12 +631,14 @@ func (dir *DirINode) refreshRootAttrs() error {
 // the HopsFS remove runs as usual (handled false). Caller holds dir.dirMutex.
 func (dir *DirINode) removeWriteBehind(name, targetPath string) (bool, error) {
 	wb := dir.FileSystem.WB
+	asked := dir.markAbsent()
 	if wb.cancelNew(targetPath) {
 		if file, ok := dir.getChildInode(Remove, name).(*FileINode); ok {
 			file.closeDroppedStaging()
 		}
 		dir.removeChildInode(Remove, name)
-		dir.addNegativeCacheEntry(name)
+		dir.nameRemoved(name)
+		dir.addNegativeCacheEntry(name, asked)
 		logger.Info("Removed a file HopsFS never had", logger.Fields{Operation: Remove, Path: targetPath})
 		return true, nil
 	}
@@ -630,12 +652,14 @@ func (dir *DirINode) removeWriteBehind(name, targetPath string) (bool, error) {
 
 // statInodeInHopsFS performs a backend Stat for a named child and caches the result.
 func (dir *DirINode) statInodeInHopsFS(operation, name string, attrs *Attrs) (fs.Node, error) {
+	asked := dir.markAbsent()
 	a, err := dir.FileSystem.getDFSConnector().Stat(path.Join(dir.AbsolutePath(), name))
 	if err != nil {
 		logger.Info("Stat failed on backend", logger.Fields{Operation: operation, Path: path.Join(dir.AbsolutePath(), name), Error: err})
 		dir.removeChildInode(operation, name)
 		if err == syscall.ENOENT {
-			dir.addNegativeCacheEntry(name)
+			dir.addNegativeCacheEntry(name, asked)
+			dir.countAbsence()
 		}
 		return nil, err
 	}

@@ -444,7 +444,7 @@ func TestAttrRefreshKeepsTheNodeMapped(t *testing.T) {
 func TestNegativeCacheIsBounded(t *testing.T) {
 	f := newTrackerFixture(t)
 	for i := 0; i < 3*maxNegativeCacheEntries; i++ {
-		f.root.addNegativeCacheEntry(fmt.Sprintf("missing-%d", i))
+		f.root.addNegativeCacheEntry(fmt.Sprintf("missing-%d", i), f.root.markAbsent())
 	}
 	assert.LessOrEqual(t, len(f.root.negativeCache), maxNegativeCacheEntries)
 }
@@ -481,4 +481,27 @@ func TestCgroupMemoryLimit(t *testing.T) {
 
 	_, ok = cgroupMemoryLimit(missing, write("v1unlimited", "9223372036854771712\n"))
 	assert.False(t, ok)
+}
+
+// HopsFS answered "not found", and the name appeared there before the answer was recorded.
+func TestAnAbsentAnswerFromBeforeTheNameAppearedIsNotKept(t *testing.T) {
+	f := newTrackerFixture(t)
+	asked := f.root.markAbsent()
+	f.root.nameAppeared("a")
+	f.root.addNegativeCacheEntry("a", asked)
+	assert.False(t, f.root.checkNegativeCache("test", "a"))
+	f.root.addNegativeCacheEntry("b", f.root.markAbsent())
+	assert.True(t, f.root.checkNegativeCache("test", "b"))
+}
+
+// A listing did not have the name, the mount made it since, and its node left the cache: HopsFS is
+// asked, since it may have the name.
+func TestANameThatLeftTheCacheIsNotKnownAbsent(t *testing.T) {
+	f := newTrackerFixture(t)
+	f.root.endListing(f.root.beginListing(), nil, nil)
+	assert.True(t, f.root.knownAbsent("a"))
+	file := f.root.addOrUpdateChildInodeAttrs("test", "a", Attrs{Name: "a", Mode: 0644})
+	assert.True(t, f.root.removeChildIfSame("a", file))
+	assert.False(t, f.root.knownAbsent("a"))
+	assert.True(t, f.root.knownAbsent("b"))
 }

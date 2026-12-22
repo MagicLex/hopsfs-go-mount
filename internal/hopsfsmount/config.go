@@ -61,6 +61,7 @@ var NameNodeRetryBudget time.Duration = -1
 var MaxReadaheadBytes int = 64 * 1024
 
 var MaxUnreferencedNodes int = 400000
+var KnownNamesMaxEntries int = 1000
 var EvictNodesMemoryPercent int = 60
 var RefuseNodesMemoryPercent int = 90
 
@@ -127,6 +128,7 @@ func ParseArgsAndInitLogger(retryPolicy *RetryPolicy) {
 	flag.IntVar(&MaxReadaheadBytes, "maxReadaheadBytes", 64*1024, "Largest kernel readahead, in bytes, the mount accepts (1-8388608). The kernel uses the lower of this and the mount's read_ahead_kb, so a readahead above the kernel default must also be written to /sys/class/bdi/<major>:<minor>/read_ahead_kb before the mount is served")
 
 	flag.IntVar(&MaxUnreferencedNodes, "maxUnreferencedNodes", 400000, "Most nodes kept for directory entries that were listed but not looked up yet. Each lives for cacheListingAttrsSecs and takes about 600 bytes. Entries listed beyond this get no node and cost one backend call when looked up")
+	flag.IntVar(&KnownNamesMaxEntries, "knownNamesMaxEntries", 1000, "Largest directory whose listing answers lookups of names it does not hold, for cacheAttrsTimeSecs. The mount lists such a directory by itself at the second absent name asked for in it. Up to 1000 entries a listing takes about as long as two stats. -1 turns this off")
 	flag.IntVar(&EvictNodesMemoryPercent, "evictNodesMemoryPercent", 60, "When the live Go heap is above this percentage of the Go memory limit, the kernel is asked to forget closed files, oldest first. Directories are never evicted")
 	flag.IntVar(&RefuseNodesMemoryPercent, "refuseNodesMemoryPercent", 90, "When the live Go heap is above this percentage of the Go memory limit, lookups of entries the mount does not hold, listings, create and mkdir fail with ENOMEM, until the heap is back below evictNodesMemoryPercent. 100 turns this off")
 

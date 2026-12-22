@@ -23,6 +23,8 @@ type Attrs struct {
 	Mtime        time.Time
 	Ctime        time.Time
 	Expires      time.Time // indicates when cached attribute information expires
+	Entries      int       // a directory's number of entries, when EntriesKnown
+	EntriesKnown bool
 }
 
 // FsInfo provides information about HDFS
