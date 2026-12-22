@@ -163,5 +163,18 @@ func TestRenameKeepsTheIdentity(t *testing.T) {
 		require.NoError(t, os.Rename(e.local("a"), e.local("b")))
 		time.Sleep(3 * CacheAttrsTimeDuration)
 		assert.Equal(t, before, e.identity("b"))
+		time.Sleep(61 * time.Second) // the kernel holds a name for 60 s, then it looks it up again
+		assert.Equal(t, before, e.identity("b"), "looked up again")
+	})
+}
+
+// Editors and atomic saves write every file under one temporary name and rename it.
+func TestFilesMadeUnderOneNameHaveTheirOwnInodes(t *testing.T) {
+	withShortAttrs(t, func(e *wbEnv) {
+		for _, name := range []string{"a", "b"} {
+			e.writeLocal("tmp", name)
+			require.NoError(t, os.Rename(e.local("tmp"), e.local(name)))
+		}
+		assert.NotEqual(t, e.identity("a").ino, e.identity("b").ino)
 	})
 }

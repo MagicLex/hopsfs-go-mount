@@ -294,6 +294,9 @@ func (dir *DirINode) Create(ctx context.Context, req *fuse.CreateRequest, resp *
 	}
 
 	newFileAttrs := Attrs{
+		// Stat keeps this number once the upload lands. With none, the FUSE library makes one from
+		// the name: a lookup after a rename then answers another number than a stat of the open node.
+		Inode:        syntheticInode(fmt.Sprintf("%s\x00%d", targetPath, dir.FileSystem.Clock.Now().UnixNano())),
 		Name:         req.Name,
 		Mode:         req.Mode,
 		Uid:          req.Uid,
