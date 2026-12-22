@@ -107,6 +107,16 @@ func TestAnotherClientsVersionShowsItsOwnIdentity(t *testing.T) {
 	})
 }
 
+func TestStatShowsTheTimeUtimesSet(t *testing.T) {
+	withWriteBehind(t, func(e *wbEnv) {
+		e.writeLocal("f", "one")
+		require.Empty(t, e.drain())
+		set := time.Date(2026, 3, 4, 5, 6, 7, 0, time.UTC)
+		require.NoError(t, os.Chtimes(e.local("f"), set, set))
+		assert.Equal(t, set.Unix(), e.identity("f").mtime.Sec)
+	})
+}
+
 // No stat runs between the second write and its landing: the time must be the write's, not the
 // last one stat gave.
 func TestSameSizeWriteShowsAsChanged(t *testing.T) {

@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"syscall"
-	"time"
 
 	"bazil.org/fuse"
 	"hopsworks.ai/hopsfsmount/internal/hopsfsmount/logger"
@@ -126,8 +125,7 @@ func UpdateTS(cache *attrCache, fileSystem *FileSystem, path string, req *fuse.S
 	}
 
 	if req.Valid.Mtime() {
-		mtime := time.Unix(int64(req.Mtime.Second()), 0)
-		cache.updateAttrs(func(attrs *Attrs) { attrs.Mtime = mtime })
+		cache.updateAttrs(func(attrs *Attrs) { attrs.Mtime = req.Mtime })
 	}
 
 	if req.Valid.Handle() {
