@@ -704,7 +704,7 @@ func (file *FileINode) newStagingFile(operation string, download bool) (*os.File
 func (file *FileINode) downloadToStaging(stagingFile *os.File, operation string) error {
 	absPath := file.AbsolutePath()
 
-	reader, err := file.FileSystem.getDFSConnector().OpenRead(absPath)
+	reader, err := file.FileSystem.getDFSConnector().OpenRead(absPath, file.attrs().Size)
 	if err != nil {
 		logger.Error("Failed to open file in DFS", file.logInfo(logger.Fields{Operation: operation, Error: err}))
 		return err
@@ -790,7 +790,7 @@ func (file *FileINode) NewFileHandle(existsInDFS bool, flags fuse.OpenFlags) (*F
 
 			// If no local file proxy was set, open from HopsFS in RO mode
 			if fh.File.fileProxy == nil {
-				reader, err := file.FileSystem.getDFSConnector().OpenRead(absPath)
+				reader, err := file.FileSystem.getDFSConnector().OpenRead(absPath, file.attrs().Size)
 				if err != nil {
 					logger.Warn(
 						"Opening file failed",

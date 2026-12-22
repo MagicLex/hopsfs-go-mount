@@ -26,7 +26,7 @@ var hadoopUserName string
 var hadoopUserID uint32 = 0
 
 type HdfsAccessor interface {
-	OpenRead(path string) (ReadSeekCloser, error) // Opens HDFS file for reading
+	OpenRead(path string, size uint64) (ReadSeekCloser, error) // Opens HDFS file for reading; size is the one last seen, a hint
 	CreateFile(path string,
 		mode os.FileMode, overwrite bool) (HdfsWriter, error) // Opens HDFS file for writing
 	CreateFileWithGroup(path string,
@@ -152,8 +152,9 @@ func (dfs *HdfsAccessorImpl) connectToNameNodeImpl() (*hdfs.Client, error) {
 	}
 }
 
-// Opens HDFS file for reading
-func (dfs *HdfsAccessorImpl) OpenRead(path string) (ReadSeekCloser, error) {
+// Opens HDFS file for reading. A small size lets the client open and read the
+// file with one namenode call; a wrong one costs a call.
+func (dfs *HdfsAccessorImpl) OpenRead(path string, size uint64) (ReadSeekCloser, error) {
 	// Blocking read. This is to reduce the connections pressue on hadoop-name-node
 	dfs.lockHadoopClient()
 	defer dfs.unlockHadoopClient()
@@ -165,14 +166,32 @@ func (dfs *HdfsAccessorImpl) OpenRead(path string) (ReadSeekCloser, error) {
 	}
 
 	startTime := time.Now()
-	reader, err := dfs.MetadataClient.Open(path)
+	reader, err := dfs.MetadataClient.OpenWithSize(path, int64(size))
 	duration := time.Since(startTime)
 
 	logger.Debug("Backend OpenRead", logger.Fields{Operation: Open, Path: path, Duration: fmt.Sprintf("%.3fms", duration.Seconds()*1000)})
 	if err != nil {
 		return nil, unwrapAndTranslateError(err)
 	}
+	if err := reader.OneCallError(); err != nil {
+		logOneCallError(path, err)
+	}
 	return NewHdfsReader(reader, dfs.attrsFromFileInfo(reader.Stat())), nil
+}
+
+var warnOneCallOnce sync.Once
+
+// logOneCallError reports an open that took the calls of the slow way because
+// the namenode refused the single call. An access error shows again at the
+// read; any other refusal is a warning, once, since it repeats per open.
+func logOneCallError(path string, err error) {
+	fields := logger.Fields{Operation: Open, Path: path, Error: err}
+	if !errors.Is(err, os.ErrPermission) {
+		warnOneCallOnce.Do(func() {
+			logger.Warn("The namenode refused to open a small file in one call; such opens take two more calls", fields)
+		})
+	}
+	logger.Debug("One-call open refused", fields)
 }
 
 // Creates new HDFS file
