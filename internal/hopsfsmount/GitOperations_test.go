@@ -30,9 +30,17 @@ const (
 // gc and fsck, delete the clone. Workers alternate between go-git and the
 // git CLI for the clone and fetch; the CLI also tries link and symlink, so
 // the mount sees both sequences of calls.
+//
+// The mount is a process of its own. Served from this one, the test hangs:
+// a child that os/exec forks closes its copy of a file go-git has open on the
+// mount before its exec, the fork holds its thread until that exec, and a
+// garbage collection that waits for the thread stops the goroutines that
+// would answer the close.
 func TestGitOperations(t *testing.T) {
 	upstream, fork := gitFixtures(t)
-	withMount(t, "/", DelaySyncUntilClose, func(mountPoint string, hdfsAccessor HdfsAccessor) {
+	mount := startMountProcess(t, buildMountBinary(t), "/", nil)
+	mountPoint := filepath.Join(mount.dir, testRoot())
+	func() {
 		reposDir, _ := uniqueTestPath(mountPoint, "git")
 		mkdir(t, reposDir)
 		defer os.RemoveAll(reposDir)
@@ -81,7 +89,10 @@ func TestGitOperations(t *testing.T) {
 			}()
 		}
 		wg.Wait()
-	})
+	}()
+	if code, _ := mount.terminate(t); code != 0 {
+		t.Errorf("the mount exited %d\n%s", code, mount.output.String())
+	}
 }
 
 // gitWorkflow removes what an earlier run left at repoPath, has cloneAndFetch
