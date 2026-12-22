@@ -305,9 +305,6 @@ func TestADirectoryTheUserMayNotListIsAskedOnce(t *testing.T) {
 
 // The mount's own listing runs beside uploads that land, as ls does.
 func TestAFileThatLandsDuringTheMountsOwnListing(t *testing.T) {
-	entries := KnownNamesMaxEntries
-	KnownNamesMaxEntries = -1 // no listing before the one under test
-	t.Cleanup(func() { KnownNamesMaxEntries = entries })
 	withWindow(t, longWindow, func(e *wbEnv, c *countingAccessor) {
 		e.writeLocal("f", "old")
 		require.Empty(t, e.drain())
@@ -319,8 +316,10 @@ func TestAFileThatLandsDuringTheMountsOwnListing(t *testing.T) {
 		f, err := os.OpenFile(e.local("f"), os.O_WRONLY, 0)
 		require.NoError(t, err)
 		dir := e.node("")
+		dir.lockChildrenMutex()
+		dir.known, dir.absences = nil, 0 // the listing under test is the next one
+		dir.unlockChildrenMutex()
 		_, before := c.in(e.dir)
-		KnownNamesMaxEntries = entries
 		var once sync.Once
 		c.hook(nil, func(p string) {
 			if p != e.dir {

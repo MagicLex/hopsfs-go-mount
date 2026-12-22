@@ -441,12 +441,13 @@ func TestUploadUsesAFreeConnector(t *testing.T) {
 		var take, free sync.Once
 		release := func() { free.Do(first.MetadataClientMutex.Unlock) }
 		taken := make(chan struct{})
-		wbStageHook = func(stage, p string) {
+		hook := func(stage, p string) {
 			if stage == "temp-complete" && p == e.remote("u.txt") {
 				take.Do(func() { first.MetadataClientMutex.Lock(); close(taken) })
 			}
 		}
-		defer func() { wbStageHook = nil }()
+		wbStageHook.Store(&hook)
+		defer wbStageHook.Store(nil)
 
 		e.writeLocal("u.txt", "uploaded")
 		within(t, taken, "the upload completing its temp")

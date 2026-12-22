@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -43,11 +44,11 @@ import (
 // wbStageHook, when set (tests only), runs at each stage of an upload: "temp-complete" after
 // the temp is complete and before its status is read, "before-publish" before the check and
 // the rename.
-var wbStageHook func(stage, path string)
+var wbStageHook atomic.Pointer[func(stage, path string)]
 
 func wbStage(stage, p string) {
-	if hook := wbStageHook; hook != nil {
-		hook(stage, p)
+	if hook := wbStageHook.Load(); hook != nil {
+		(*hook)(stage, p)
 	}
 }
 

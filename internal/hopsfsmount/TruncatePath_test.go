@@ -187,12 +187,13 @@ func TestOpenWithTruncatePublishesAtItsClose(t *testing.T) {
 	withAndWithoutWriteBehind(t, func(t *testing.T, e *wbEnv) {
 		e.writeExternal("o.txt", "old content")
 		var uploads atomic.Int32
-		wbStageHook = func(stage, p string) {
+		hook := func(stage, p string) {
 			if stage == "temp-complete" && p == e.remote("o.txt") {
 				uploads.Add(1)
 			}
 		}
-		defer func() { wbStageHook = nil }()
+		wbStageHook.Store(&hook)
+		defer wbStageHook.Store(nil)
 
 		overwrite := func(was, content string) {
 			f, err := os.OpenFile(e.local("o.txt"), os.O_WRONLY|os.O_TRUNC, 0)
@@ -272,13 +273,15 @@ func dirNodeChild(e *wbEnv, name string) *FileINode {
 func TestFailedTruncateByPathLeavesNoHandle(t *testing.T) {
 	limit := StagingCacheMaxDownloadSize
 	StagingCacheMaxDownloadSize = 4
-	t.Cleanup(func() { StagingCacheMaxDownloadSize = limit })
+	dir := StagingDir
+	StagingDir = filepath.Join(t.TempDir(), "staging")
+	require.NoError(t, os.Mkdir(StagingDir, 0700))
+	t.Cleanup(func() { StagingCacheMaxDownloadSize, StagingDir = limit, dir })
 	withAndWithoutWriteBehind(t, func(t *testing.T, e *wbEnv) {
 		e.writeExternal("f.txt", "0123456789")
-		dir := StagingDir
-		StagingDir = "/nonexistent-staging-dir"
+		require.NoError(t, os.Rename(StagingDir, StagingDir+".away"))
 		err := os.Truncate(e.local("f.txt"), 4)
-		StagingDir = dir
+		require.NoError(t, os.Rename(StagingDir+".away", StagingDir))
 		require.Error(t, err)
 		assert.Equal(t, 0, openHandles(e, "f.txt"))
 		e.landed()
@@ -358,7 +361,7 @@ func TestTruncateByPathOfAFileNotLandedYet(t *testing.T) {
 		case <-time.After(30 * time.Second):
 			t.Fatal("the truncate did not return after the upload")
 		}
-		wbStageHook = nil
+		wbStageHook.Store(nil)
 
 		e.writeLocal("n.txt", "0123456789")
 		require.NoError(t, os.Truncate(e.local("n.txt"), 4))

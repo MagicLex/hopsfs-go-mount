@@ -399,7 +399,7 @@ func TestStagingFileCacheWithHopsFS(t *testing.T) {
 		}
 
 		// Verify cache has the modified file
-		hdfsPath := "/cache_test_file.txt"
+		hdfsPath := filepath.Join(testRoot(), "cache_test_file.txt")
 
 		// Wait for Release to populate the cache (Release is async in FUSE).
 		time.Sleep(100 * time.Millisecond)
@@ -497,10 +497,10 @@ func TestStagingFileCacheMaxFileSizeLimit(t *testing.T) {
 			assert.Equal(t, expect, cacheHit, "Unexpected cache state for %s", hdfsPath)
 		}
 
-		checkCached(small1, "/small_cache_1.txt", false)
-		checkCached(small2, "/small_cache_2.txt", true)
-		checkCached(big1, "/big_cache_1.txt", false)
-		checkCached(big2, "/big_cache_2.txt", false)
+		checkCached(small1, filepath.Join(testRoot(), "small_cache_1.txt"), false)
+		checkCached(small2, filepath.Join(testRoot(), "small_cache_2.txt"), true)
+		checkCached(big1, filepath.Join(testRoot(), "big_cache_1.txt"), false)
+		checkCached(big2, filepath.Join(testRoot(), "big_cache_2.txt"), false)
 	})
 }
 
@@ -573,7 +573,7 @@ func TestStagingFileCacheMultipleChmodOperations(t *testing.T) {
 
 	withMount(t, "/", DelaySyncUntilClose, func(mountPoint string, hdfsAccessor HdfsAccessor) {
 		testFile := filepath.Join(mountPoint, "multi_chmod_cache_test.txt")
-		hdfsPath := "/multi_chmod_cache_test.txt"
+		hdfsPath := filepath.Join(testRoot(), "multi_chmod_cache_test.txt")
 		_ = os.Remove(testFile) // Clean up from previous runs
 
 		testData := "Initial content"

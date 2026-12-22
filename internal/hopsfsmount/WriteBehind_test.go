@@ -47,7 +47,7 @@ func withWriteBehind(t *testing.T, fn func(e *wbEnv)) {
 	WriteBehindEnabled = true
 	t.Cleanup(func() {
 		WriteBehindEnabled, WriteBehindMaxFiles, WriteBehindWait, WriteBehindWorkers = enabled, maxFiles, wait, workers
-		wbStageHook = nil
+		wbStageHook.Store(nil)
 	})
 
 	ext := externalClient(t)
@@ -126,7 +126,7 @@ func (e *wbEnv) hold(stage, name string) (reached <-chan struct{}, release func(
 	at := make(chan struct{})
 	gate := make(chan struct{})
 	var once sync.Once
-	wbStageHook = func(s, p string) {
+	hook := func(s, p string) {
 		if s == stage && p == target {
 			once.Do(func() {
 				close(at)
@@ -134,6 +134,7 @@ func (e *wbEnv) hold(stage, name string) (reached <-chan struct{}, release func(
 			})
 		}
 	}
+	wbStageHook.Store(&hook)
 	return at, func() { close(gate) }
 }
 
