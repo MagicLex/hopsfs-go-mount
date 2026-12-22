@@ -33,6 +33,9 @@ const (
 func TestGitOperations(t *testing.T) {
 	upstream, fork := gitFixtures(t)
 	withMount(t, "/", DelaySyncUntilClose, func(mountPoint string, hdfsAccessor HdfsAccessor) {
+		reposDir, _ := uniqueTestPath(mountPoint, "git")
+		mkdir(t, reposDir)
+		defer os.RemoveAll(reposDir)
 		clients := []struct {
 			name          string
 			cloneAndFetch func(repoPath string) error
@@ -68,7 +71,7 @@ func TestGitOperations(t *testing.T) {
 		var wg sync.WaitGroup
 		for i := range gitWorkers {
 			client := clients[i%len(clients)]
-			repoPath := filepath.Join(mountPoint, fmt.Sprintf("%s%d", client.name, i))
+			repoPath := filepath.Join(reposDir, fmt.Sprintf("%s%d", client.name, i))
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
