@@ -241,12 +241,7 @@ func (wb *WriteBehind) enqueue(file *FileINode, size int64) (uint64, error) {
 	wb.mu.Unlock()
 	logger.Info("Write-behind queue full: this close uploads the file", logger.Fields{Operation: Flush, Path: p, Bytes: size})
 
-	tuple, landed, err := wb.publishGen(e, p, base, gen, true, size)
-	if landed {
-		// attrMu only, as releaseIfClean does: the caller holds dataMutex, which comes after fileMutex.
-		file.updateAttrs(func(a *Attrs) { a.Inode, a.Size, a.Mtime = tuple.Inode, tuple.Size, tuple.Mtime })
-	}
-	if err != nil {
+	if err := wb.publishGen(e, p, base, gen, true, size); err != nil {
 		return gen, syscall.EIO
 	}
 	return gen, nil
@@ -432,24 +427,22 @@ func (wb *WriteBehind) upload(e *wbEntry, base *Attrs) {
 	gen, p := e.staged, e.path
 	wb.mu.Unlock()
 
-	tuple, landed, _ := wb.publishGen(e, p, base, gen, false, 0)
+	wb.publishGen(e, p, base, gen, false, 0)
 	file.unlockData()
-
-	if landed {
-		file.lockFile()
-		file.updateAttrs(func(a *Attrs) { a.Inode, a.Size, a.Mtime = tuple.Inode, tuple.Size, tuple.Mtime })
-		file.unlockFile()
-	}
 }
 
 // Publishes generation gen of e and records the outcome. inline: the caller's close uploads e
 // itself (enqueue), and size is its staged size. An inline upload that fails or conflicts is
 // counted against the queue as a failed one is, and its error counts as reported, since the
-// close returns it. Returns whether gen landed and is the last generation, and the
-// error a close returns. Caller holds file.dataMutex.
-func (wb *WriteBehind) publishGen(e *wbEntry, p string, base *Attrs, gen uint64, inline bool, size int64) (Attrs, bool, error) {
+// close returns it. Returns the error a close returns. Caller holds file.dataMutex.
+func (wb *WriteBehind) publishGen(e *wbEntry, p string, base *Attrs, gen uint64, inline bool, size int64) error {
 	file := e.file
-	tuple, conflictPath, err := wb.publish(file, p, base, gen)
+	var tuple Attrs
+	var conflictPath string
+	stagedMtime, err := file.stagedMtime()
+	if err == nil {
+		tuple, conflictPath, err = wb.publish(file, p, base, gen)
+	}
 
 	wb.mu.Lock()
 	switch {
@@ -482,9 +475,10 @@ func (wb *WriteBehind) publishGen(e *wbEntry, p string, base *Attrs, gen uint64,
 
 	if landed {
 		file.loadedBase = &tuple
+		file.landed(tuple, stagedMtime)
 		wb.releaseIfClean(file, e)
 	}
-	return tuple, landed, err
+	return err
 }
 
 // Drops a landed entry whose file is not being written, and releases the staging file the way
@@ -814,6 +808,21 @@ func (wb *WriteBehind) newChildren(dir string) []*wbEntry {
 		}
 	}
 	return out
+}
+
+// stagedMtime is the staged file's mtime. Caller holds file.dataMutex, so no write changes it.
+func (file *FileINode) stagedMtime() (time.Time, error) {
+	file.lockFileHandles()
+	defer file.unlockFileHandles()
+	lrwfp, ok := file.fileProxy.(*LocalRWFileProxy)
+	if !ok {
+		return time.Time{}, os.ErrNotExist
+	}
+	st, err := lrwfp.localFile.Stat()
+	if err != nil {
+		return time.Time{}, err
+	}
+	return st.ModTime(), nil
 }
 
 func (file *FileINode) stagedSize() (int64, error) {

@@ -99,7 +99,7 @@ func (file *FileINode) Attr(ctx context.Context, a *fuse.Attr) error {
 			attrs.Size = uint64(fileInfo.Size())
 			attrs.Mtime = fileInfo.ModTime()
 		})
-		attrs := file.attrs()
+		attrs := file.shownAttrs()
 		return attrs.ConvertAttrToFuse(a)
 	}
 	file.unlockFileHandles()
@@ -119,7 +119,7 @@ func (file *FileINode) Attr(ctx context.Context, a *fuse.Attr) error {
 		cached := file.attrs()
 		logger.Info("Stat successful. Returning from Cache ", logger.Fields{Operation: GetattrFile, Path: file.AbsolutePath(), FileSize: cached.Size, IsDir: cached.Mode.IsDir(), IsRegular: cached.Mode.IsRegular()})
 	}
-	attrs := file.attrs()
+	attrs := file.shownAttrs()
 	return attrs.ConvertAttrToFuse(a)
 }
 
