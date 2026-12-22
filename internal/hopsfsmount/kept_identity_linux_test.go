@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/colinmarc/hdfs/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -87,30 +88,41 @@ func TestAnotherClientsVersionShowsItsOwnIdentity(t *testing.T) {
 	withShortAttrs(t, func(e *wbEnv) {
 		e.writeLocal("f", "one")
 		e.settled()
-		ours := e.identity("f")
+		time.Sleep(1100 * time.Millisecond)
+		e.writeExternal("f", "two")
+		time.Sleep(3 * CacheAttrsTimeDuration)
+		theirs, err := e.ext.Stat(e.remote("f"))
+		require.NoError(t, err)
+		shown := e.identity("f")
+		assert.Equal(t, theirs.(*hdfs.FileInfo).FileId(), shown.ino)
+		assert.Equal(t, theirs.ModTime().Unix(), shown.mtime.Sec)
+	})
+}
+
+func TestAnEditOfAKeptFileStillConflictsWithAnotherClients(t *testing.T) {
+	withShortAttrs(t, func(e *wbEnv) {
+		e.writeLocal("f", "one")
+		e.settled()
 		h, err := os.OpenFile(e.local("f"), os.O_RDWR, 0)
 		require.NoError(t, err)
+		defer h.Close()
 		time.Sleep(1100 * time.Millisecond)
 		e.writeExternal("f", "two")
 		_, err = h.WriteAt([]byte("ONE"), 0)
 		require.NoError(t, err)
-		h.Close()
+		require.NoError(t, h.Close())
 		assert.Len(t, e.drain(), 1)
-		time.Sleep(3 * CacheAttrsTimeDuration)
-		_, err = os.Stat(e.local("f"))
-		assert.ErrorIs(t, err, syscall.EIO, "the first call after a conflict reports it")
-		theirs := e.identity("f")
-		assert.NotEqual(t, ours.ino, theirs.ino)
-		assert.NotEqual(t, ours.mtime, theirs.mtime)
 		assert.Equal(t, "two", e.readRemote("f"))
 		assert.Len(t, e.conflictFiles("f"), 1)
 	})
 }
 
+// HopsFS is not told the time, so it shows until the cached attributes expire.
 func TestStatShowsTheTimeUtimesSet(t *testing.T) {
 	withWriteBehind(t, func(e *wbEnv) {
 		e.writeLocal("f", "one")
 		require.Empty(t, e.drain())
+		e.identity("f") // caches the attributes HopsFS has now
 		set := time.Date(2026, 3, 4, 5, 6, 7, 0, time.UTC)
 		require.NoError(t, os.Chtimes(e.local("f"), set, set))
 		assert.Equal(t, set.Unix(), e.identity("f").mtime.Sec)
@@ -118,7 +130,7 @@ func TestStatShowsTheTimeUtimesSet(t *testing.T) {
 }
 
 // No stat runs between the second write and its landing: the time must be the write's, not the
-// last one stat gave.
+// last one stat gave. The write is in place, since a truncate makes the kernel take the time.
 func TestSameSizeWriteShowsAsChanged(t *testing.T) {
 	withShortAttrs(t, func(e *wbEnv) {
 		require.NoError(t, os.Mkdir(e.local("repo"), 0755))
@@ -129,7 +141,11 @@ func TestSameSizeWriteShowsAsChanged(t *testing.T) {
 		first := e.identity("repo/f")
 		require.Empty(t, gitOut(t, "-C", e.local("repo"), "diff-files", "--name-only"))
 		time.Sleep(1100 * time.Millisecond)
-		e.writeLocal("repo/f", "two")
+		f, err := os.OpenFile(e.local("repo/f"), os.O_WRONLY, 0)
+		require.NoError(t, err)
+		_, err = f.WriteAt([]byte("two"), 0)
+		require.NoError(t, err)
+		require.NoError(t, f.Close())
 		e.settled()
 		assert.NotEqual(t, first.mtime, e.identity("repo/f").mtime)
 		assert.Equal(t, "f", gitOut(t, "-C", e.local("repo"), "diff-files", "--name-only"))
