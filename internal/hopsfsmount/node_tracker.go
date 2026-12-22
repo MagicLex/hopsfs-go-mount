@@ -183,6 +183,7 @@ type nodeTracker struct {
 	kept         nodeList // nodes in nodeKept, files and directories
 	keeps        uint64   // keeps so far, the source of keptSeq
 	dead         []*trackedNode
+	records      []*knownNames // listings that answer for absent names, oldest first
 
 	// Written by measurePressure only.
 	evicting     atomic.Bool
@@ -385,6 +386,31 @@ func (t *nodeTracker) refusesNewNodes() bool {
 	return true
 }
 
+// recorded has a pass end k once its time is over, so a walk over a large tree does not leave one
+// record in each directory. The caller holds the directory's childrenMutex.
+func (t *nodeTracker) recorded(k *knownNames) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.records = append(t.records, k)
+}
+
+func (t *nodeTracker) endRecords(now time.Time) {
+	t.mu.Lock()
+	n := 0
+	for n < len(t.records) && now.After(t.records[n].until) {
+		n++
+	}
+	over := t.records[:n]
+	if t.records = t.records[n:]; len(t.records) == 0 {
+		t.records = nil
+	}
+	t.mu.Unlock()
+	for i, k := range over {
+		k.dir.forgetRecord(k)
+		over[i] = nil // the list's array lives on while a record is left
+	}
+}
+
 type detachment struct {
 	parent *baseDirNode
 	name   string
@@ -397,11 +423,13 @@ type eviction struct {
 	file   *FileINode
 }
 
-// pass does one round of the worker's jobs: release kept nodes whose uploads
-// have landed, drop expired unreferenced nodes, detach dead nodes from their
-// parents, and under memory pressure drop every unreferenced node, which takes
-// no kernel call, and ask the kernel to give files up.
+// pass does one round of the worker's jobs: end the listings' records whose
+// time is over, release kept nodes whose uploads have landed, drop expired
+// unreferenced nodes, detach dead nodes from their parents, and under memory
+// pressure drop every unreferenced node, which takes no kernel call, and ask
+// the kernel to give files up.
 func (t *nodeTracker) pass(now time.Time) {
+	t.endRecords(now)
 	t.releaseKept()
 	evicting := t.evicting.Load()
 	t.mu.Lock()

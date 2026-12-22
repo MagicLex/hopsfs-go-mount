@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -189,6 +190,14 @@ func TestADrainEndsEveryAbsentAnswer(t *testing.T) {
 			require.Contains(t, string(reply), "exit 0")
 		}
 
+		// One name asked for in a directory that was never listed: the stat's own answer is kept.
+		require.NoError(t, e.ext.Mkdir(e.remote("unlisted"), 0755))
+		e.absent("unlisted/theirs")
+		e.writeExternal("unlisted/theirs", "one")
+		e.absent("unlisted/theirs")
+		drain()
+		e.present("unlisted/theirs")
+
 		e.known("")
 		e.absent("theirs")
 		e.writeExternal("theirs", "one")
@@ -300,6 +309,84 @@ func TestADirectoryTheUserMayNotListIsAskedOnce(t *testing.T) {
 		stats, lists := c.in(e.remote("d"))
 		assert.Equal(t, 6, stats)
 		assert.Equal(t, 1, lists)
+	})
+}
+
+// mv d old && mkdir d while HopsFS is asked for d: the answer is the new directory's, and the node
+// that asked is old by then. The rename and the mkdir are called on the nodes, so that no kernel
+// lock orders them after the listing.
+func TestAListingOfADirectoryThatMovedIsNotKept(t *testing.T) {
+	for how, list := range map[string]func(e *wbEnv){
+		"the mount's own": func(e *wbEnv) { e.absent("d/x"); e.absent("d/y") },
+		"ls": func(e *wbEnv) {
+			_, err := os.ReadDir(e.local("d"))
+			require.NoError(e.t, err)
+		},
+	} {
+		t.Run(how, func(t *testing.T) {
+			withWindow(t, longWindow, func(e *wbEnv, c *countingAccessor) {
+				ctx := context.Background()
+				require.NoError(t, e.ext.Mkdir(e.remote("d"), 0755))
+				e.writeExternal("d/ours", "one")
+				parent, dir := e.node(""), e.node("d")
+				var once sync.Once
+				c.mu.Lock()
+				c.onList = func(p string) {
+					if p != e.remote("d") {
+						return
+					}
+					once.Do(func() {
+						assert.NoError(t, parent.Rename(ctx, &fuse.RenameRequest{OldName: "d", NewName: "old"}, parent))
+						_, err := parent.Mkdir(ctx, &fuse.MkdirRequest{Name: "d", Mode: os.ModeDir | 0755})
+						assert.NoError(t, err)
+						e.writeExternal("d/theirs", "one")
+					})
+				}
+				c.mu.Unlock()
+				list(e)
+				require.Equal(t, e.remote("old"), dir.AbsolutePath(), "the directory moved during the listing")
+				_, err := dir.Lookup(ctx, "ours")
+				assert.NoError(t, err, "a file of the directory that moved")
+				_, err = dir.Lookup(ctx, "theirs")
+				assert.ErrorIs(t, err, syscall.ENOENT, "a file of the directory made at its path")
+			})
+		})
+	}
+}
+
+// A directory nobody asks again keeps no names. The tests' mounts run no tracker worker.
+func TestAPassEndsARecordWhoseTimeIsOver(t *testing.T) {
+	withWindow(t, longWindow, func(e *wbEnv, _ *countingAccessor) {
+		dir := e.known("")
+		tracker := e.fs.tracker
+		tracker.pass(time.Now())
+		require.True(t, dir.knownAbsent("no such name"), "its time is not over")
+		tracker.pass(time.Now().Add(longWindow + time.Minute))
+		dir.lockChildrenMutex()
+		defer dir.unlockChildrenMutex()
+		assert.Nil(t, dir.known)
+		assert.Empty(t, tracker.records)
+	})
+}
+
+// The record compares the name asked for with the bytes HopsFS returns. A name that is not valid
+// UTF-8 needs no case here: the namenode refuses it.
+func TestAnAccentedNameIsFoundAfterAListing(t *testing.T) {
+	withWindow(t, longWindow, func(e *wbEnv, _ *countingAccessor) {
+		const name = "café.txt"
+		e.writeLocal(name, "one")
+		require.Empty(t, e.drain())
+		dir := e.node("")
+		require.True(t, dir.removeChildIfSame(name, dir.getChildInode(Lookup, name)))
+		_, err := dir.ReadDirAll(context.Background())
+		require.NoError(t, err)
+		dir.removeChildIfSame(name, dir.getChildInode(Lookup, name)) // the listing's own node
+		dir.lockChildrenMutex()
+		_, listed := dir.known.names[name]
+		dir.unlockChildrenMutex()
+		assert.True(t, listed)
+		_, err = dir.Lookup(context.Background(), name)
+		assert.NoError(t, err)
 	})
 }
 

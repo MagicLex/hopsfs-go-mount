@@ -47,6 +47,7 @@ type FileSystem struct {
 	root                      *DirINode       // the root the server walks; the control socket walks the same tree
 	rootOnce                  sync.Once
 	drains                    atomic.Uint64 // raised by each drain: no "not found" from before it holds
+	dirMoves                  atomic.Uint64 // raised once a directory has moved: no listing asked for before it is kept
 }
 
 // Verify that *FileSystem implements necesary FUSE interfaces

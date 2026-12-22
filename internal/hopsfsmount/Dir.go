@@ -143,13 +143,14 @@ func (dir *DirINode) ReadDirAll(ctx context.Context) ([]fuse.Dirent, error) {
 	dir.lockMutex()
 	defer dir.unlockMutex()
 
-	absolutePath := dir.AbsolutePath()
-	logger.Info("Read directory", logger.Fields{Operation: ReadDir, Path: absolutePath})
-
 	// The listing itself is held in memory until the kernel has read it.
 	if dir.FileSystem.tracker.refusesNewNodes() {
 		return nil, syscall.ENOMEM
 	}
+
+	l := dir.beginListing()
+	absolutePath := dir.AbsolutePath()
+	logger.Info("Read directory", logger.Fields{Operation: ReadDir, Path: absolutePath})
 
 	// Taken before the listing: a file that lands during it is in one of the two.
 	wb := dir.FileSystem.WB
@@ -158,13 +159,13 @@ func (dir *DirINode) ReadDirAll(ctx context.Context) ([]fuse.Dirent, error) {
 		newNames = wb.newChildren(absolutePath)
 	}
 
-	l := dir.beginListing()
 	allAttrs, err := dir.FileSystem.getDFSConnector().ReadDir(absolutePath)
 	defer func() { dir.endListing(l, allAttrs, err) }()
 	if err != nil {
 		logger.Warn("Failed to list DFS directory", logger.Fields{Operation: ReadDir, Path: absolutePath, Error: err})
 		return nil, err
 	}
+	moved := dir.moved(l) // then this request alone gets the answer
 	// Counted from the end of the listing, so the stats that follow it (ls -l,
 	// du) find every entry's attributes valid however long the listing took.
 	// A node the listing makes and the kernel never looks up is dropped then.
@@ -184,7 +185,7 @@ func (dir *DirINode) ReadDirAll(ctx context.Context) ([]fuse.Dirent, error) {
 			})
 			listed[a.Name] = true
 			// A file write-behind has not landed keeps its local attributes.
-			if wb == nil || !wb.pending(dir.AbsolutePathForChild(a.Name)) {
+			if !moved && (wb == nil || !wb.pending(dir.AbsolutePathForChild(a.Name))) {
 				a.Expires = listingExpires
 				dir.addOrUpdateChild(dir, a.Name, a, true)
 			}
@@ -597,6 +598,7 @@ func (srcParent *DirINode) renameInt(operationName, oldName, newName string, dst
 	if dnode, ok := srcInode.(*DirINode); ok {
 		logger.Trace("Rename src is dir", logger.Fields{Operation: operationName, From: oldPath, To: newPath})
 		dnode.move(dstDir, newName)
+		srcParent.FileSystem.dirMoves.Add(1)
 		srcParent.FileSystem.tracker.moved(&dnode.trackedNode, &dstDir.baseDirNode, newName)
 		dstDir.adoptChildInode(Rename, newName, dnode)
 	}

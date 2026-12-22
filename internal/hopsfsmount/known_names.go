@@ -18,6 +18,7 @@ import (
 // name another client adds is denied no longer than a single "not found" is. The mount's own
 // changes never extend it.
 type knownNames struct {
+	dir    *baseDirNode
 	names  map[string]struct{} // what HopsFS has, or may have: these are asked for
 	until  time.Time
 	drains uint64 // FileSystem.drains when the listing began
@@ -25,8 +26,9 @@ type knownNames struct {
 
 // listing is one listing of a directory on its way: what has to hold for its answer to be used.
 type listing struct {
-	began  time.Time
-	drains uint64
+	began    time.Time
+	drains   uint64
+	dirMoves uint64
 }
 
 // absentMark is taken before a call that can answer "not found", and compared after it.
@@ -39,12 +41,19 @@ func (dir *baseDirNode) markAbsent() absentMark {
 }
 
 // beginListing starts the record of names that change while HopsFS is listed. The caller holds
-// dirMutex, or listMutex with dirMutex shared, so one listing of a directory runs at a time.
+// dirMutex, or listMutex with dirMutex shared, so one listing of a directory runs at a time. The
+// caller takes the directory's path after this call, so that a rename in between shows (moved).
 func (dir *baseDirNode) beginListing() listing {
 	dir.lockChildrenMutex()
 	defer dir.unlockChildrenMutex()
 	dir.changed = map[string]bool{}
-	return listing{dir.FileSystem.Clock.Now(), dir.FileSystem.drains.Load()}
+	return listing{dir.FileSystem.Clock.Now(), dir.FileSystem.drains.Load(), dir.FileSystem.dirMoves.Load()}
+}
+
+// moved reports whether a directory moved since the listing began. The answer can then be that of
+// another directory, made at the path since: mv a a.old && mkdir a, beside a listing of a.
+func (dir *baseDirNode) moved(l listing) bool {
+	return dir.FileSystem.dirMoves.Load() != l.dirMoves
 }
 
 // endListing records the names a listing returned, when it is small enough. A name that left the
@@ -55,7 +64,7 @@ func (dir *baseDirNode) endListing(l listing, attrs []Attrs, err error) {
 	defer dir.unlockChildrenMutex()
 	changed := dir.changed
 	dir.changed, dir.known, dir.absences = nil, nil, 0
-	if err != nil {
+	if err != nil || dir.moved(l) {
 		return
 	}
 	dir.updateAttrs(func(a *Attrs) { a.Entries, a.EntriesKnown = len(attrs), true })
@@ -69,7 +78,17 @@ func (dir *baseDirNode) endListing(l listing, attrs []Attrs, err error) {
 	for name := range changed {
 		names[name] = struct{}{}
 	}
-	dir.known = &knownNames{names: names, until: l.began.Add(CacheAttrsTimeDuration), drains: l.drains}
+	dir.known = &knownNames{dir: dir, names: names, until: l.began.Add(CacheAttrsTimeDuration), drains: l.drains}
+	dir.FileSystem.tracker.recorded(dir.known)
+}
+
+// forgetRecord ends k, unless a later listing has replaced it.
+func (dir *baseDirNode) forgetRecord(k *knownNames) {
+	dir.lockChildrenMutex()
+	defer dir.unlockChildrenMutex()
+	if dir.known == k {
+		dir.known = nil
+	}
 }
 
 // knownLocked returns the record while it holds, and drops it once it does not.
@@ -168,8 +187,8 @@ func (dir *DirINode) absentByListing(name string) bool {
 	dir.listMutex.Lock()
 	defer dir.listMutex.Unlock()
 	if dir.ownListingDue() {
-		absolutePath := dir.AbsolutePath()
 		l := dir.beginListing()
+		absolutePath := dir.AbsolutePath()
 		attrs, err := dir.FileSystem.getDFSConnector().ReadDir(absolutePath)
 		dir.endListing(l, attrs, err)
 		logger.Info("Listed a directory for its absent names", logger.Fields{Operation: Lookup, Path: absolutePath, Entries: len(attrs), Error: err})

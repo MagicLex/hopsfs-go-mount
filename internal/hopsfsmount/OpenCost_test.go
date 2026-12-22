@@ -23,8 +23,8 @@ import (
 )
 
 // countingAccessor passes every call to the real accessor and counts Stat, OpenRead and ReadDir
-// per path and the bytes read from HopsFS. onStat, when set, runs before each Stat; onListed runs
-// once a ReadDir has its answer, before the mount gets it.
+// per path and the bytes read from HopsFS. onStat and onList, when set, run before each Stat and
+// ReadDir; onListed runs once a ReadDir has its answer, before the mount gets it.
 type countingAccessor struct {
 	HdfsAccessor
 	mu        sync.Mutex
@@ -33,10 +33,17 @@ type countingAccessor struct {
 	bytesRead atomic.Int64
 	onStat    func(path string)
 	lists     map[string]int
+	onList    func(path string)
 	onListed  func(path string)
 }
 
 func (c *countingAccessor) ReadDir(p string) ([]Attrs, error) {
+	c.mu.Lock()
+	before := c.onList
+	c.mu.Unlock()
+	if before != nil {
+		before(p)
+	}
 	attrs, err := c.HdfsAccessor.ReadDir(p)
 	c.mu.Lock()
 	if c.lists == nil {
