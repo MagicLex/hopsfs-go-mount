@@ -94,13 +94,16 @@ type WriteBehind struct {
 	bytes   int64
 	fenced  bool
 	closed  bool
+	ownTag  string // the tag this mount was given, when it has the form of one: no other living mount has it
 }
 
 func NewWriteBehind(fs *FileSystem) *WriteBehind {
-	if WriteBehindTempTag == "" {
-		WriteBehindTempTag, _ = os.Hostname()
-	}
 	wb := &WriteBehind{fs: fs, entries: map[string]*wbEntry{}}
+	if WriteBehindTempTag == "" {
+		WriteBehindTempTag, _ = os.Hostname() // every sandbox has the same one
+	} else if wbTagOnly.MatchString(WriteBehindTempTag) {
+		wb.ownTag = WriteBehindTempTag
+	}
 	wb.cond = sync.NewCond(&wb.mu)
 	for i := 0; i < WriteBehindWorkers; i++ {
 		go wb.worker()
@@ -115,11 +118,6 @@ func NewWriteBehind(fs *FileSystem) *WriteBehind {
 func wbTempName(name string) string {
 	sum := sha256.Sum256([]byte(name))
 	return fmt.Sprintf(".hopsfs-%x-%s", sum[:12], WriteBehindTempTag)
-}
-
-// A temp of any mount: listings hide them.
-func isWBTemp(name string) bool {
-	return strings.HasPrefix(name, ".") && strings.Contains(name, ".hopsfs-")
 }
 
 // Registers a file created through this mount (HopsFS does not have it until its first
@@ -518,9 +516,24 @@ func (wb *WriteBehind) releaseIfClean(file *FileINode, e *wbEntry) {
 	}
 }
 
+// How often an upload writes its temp at most, when another client deletes it before the rename.
+const wbTempWrites = 3
+
+var errTempGone = errors.New("the hidden upload file is gone")
+
 // Writes the staged content to the temp, reads its tuple, and publishes it. Returns the new
 // base, or the conflict file our bytes went to, or the error.
 func (wb *WriteBehind) publish(file *FileINode, p string, base *Attrs, gen uint64) (Attrs, string, error) {
+	for write := 1; ; write++ {
+		tuple, conflict, err := wb.publishOnce(file, p, base, gen)
+		if !errors.Is(err, errTempGone) || write == wbTempWrites {
+			return tuple, conflict, err
+		}
+		logger.Warn("Write-behind upload: the hidden file is gone, it is written again", logger.Fields{Operation: Flush, Path: p})
+	}
+}
+
+func (wb *WriteBehind) publishOnce(file *FileINode, p string, base *Attrs, gen uint64) (Attrs, string, error) {
 	file.lockFileHandles()
 	lrwfp, ok := file.fileProxy.(*LocalRWFileProxy)
 	file.unlockFileHandles()
@@ -538,7 +551,7 @@ func (wb *WriteBehind) publish(file *FileINode, p string, base *Attrs, gen uint6
 		if err == nil {
 			break
 		}
-		if IsSuccessOrNonRetriableError(err) || !op.ShouldRetry("write-behind upload of %s: %s", p, err) {
+		if err == errTempGone || IsSuccessOrNonRetriableError(err) || !op.ShouldRetry("write-behind upload of %s: %s", p, err) {
 			return Attrs{}, "", err
 		}
 	}
@@ -551,16 +564,19 @@ func (wb *WriteBehind) publish(file *FileINode, p string, base *Attrs, gen uint6
 		if err != nil && err != syscall.ENOENT {
 			return Attrs{}, "", err
 		}
+		if err == nil && sameVersion(current, tuple) {
+			return tuple, "", nil // the path has our bytes already
+		}
 		if err == syscall.ENOENT || !sameVersion(current, *base) {
 			return wb.toConflict(file, p, temp, tuple, gen)
 		}
-		if err := wb.fs.getDFSConnector().Rename2(temp, p, hdfs.RENAME_OPTION_NONE); err != nil {
+		if err := wb.renameTemp(temp, p, tuple, hdfs.RENAME_OPTION_NONE); err != nil {
 			return Attrs{}, "", err
 		}
 		return tuple, "", nil
 	}
 
-	if err := wb.fs.getDFSConnector().Rename2(temp, p, hdfs.RENAME_NOREPLACE); err != nil {
+	if err := wb.renameTemp(temp, p, tuple, hdfs.RENAME_NOREPLACE); err != nil {
 		// A retried rename whose first call landed answers "exists": then the path holds ours.
 		if err == syscall.EEXIST {
 			if current, statErr := wb.fs.getDFSConnector().Stat(p); statErr == nil && sameVersion(current, tuple) {
@@ -573,10 +589,26 @@ func (wb *WriteBehind) publish(file *FileINode, p string, base *Attrs, gen uint6
 	return tuple, "", nil
 }
 
+// renameTemp gives the temp the name to. When the temp is gone it returns errTempGone, or nil if that
+// name has the temp's file already.
+func (wb *WriteBehind) renameTemp(temp, to string, tuple Attrs, options hdfs.RenameOptions) error {
+	err := wb.fs.getDFSConnector().Rename2(temp, to, options)
+	if err != syscall.ENOENT {
+		return err
+	}
+	if current, statErr := wb.fs.getDFSConnector().Stat(to); statErr == nil && sameVersion(current, tuple) {
+		return nil
+	}
+	if _, statErr := wb.fs.getDFSConnector().Stat(temp); statErr == syscall.ENOENT {
+		return errTempGone
+	}
+	return err
+}
+
 func (wb *WriteBehind) toConflict(file *FileINode, p, temp string, tuple Attrs, gen uint64) (Attrs, string, error) {
 	suffix := fmt.Sprintf(".conflict-%s-%d", wb.fs.Clock.Now().UTC().Format("20060102T150405.000Z"), gen)
 	conflict := path.Join(path.Dir(p), nameWithSuffix(path.Base(p), suffix))
-	err := wb.fs.getDFSConnector().Rename2(temp, conflict, hdfs.RENAME_NOREPLACE)
+	err := wb.renameTemp(temp, conflict, tuple, hdfs.RENAME_NOREPLACE)
 	file.conflictFileMade(conflict)
 	if err != nil {
 		return Attrs{}, "", fmt.Errorf("conflict on %s, and moving ours to %s failed: %w", p, conflict, err)
@@ -618,7 +650,11 @@ func (wb *WriteBehind) writeTemp(file *FileINode, lrwfp *LocalRWFileProxy, temp,
 	}
 	wbStage("temp-complete", p)
 	// Nobody else writes the temp, so this is exactly our bytes; a rename keeps all three.
-	return wb.fs.getDFSConnector().Stat(temp)
+	tuple, err := wb.fs.getDFSConnector().Stat(temp)
+	if err == syscall.ENOENT {
+		err = errTempGone
+	}
+	return tuple, err
 }
 
 func sameVersion(a, b Attrs) bool {

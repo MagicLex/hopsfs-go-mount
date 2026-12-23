@@ -181,7 +181,7 @@ func (dir *DirINode) ReadDirAll(ctx context.Context) ([]fuse.Dirent, error) {
 	entries := make([]fuse.Dirent, 0, len(allAttrs))
 	listed := make(map[string]bool, len(allAttrs))
 	for _, a := range allAttrs {
-		if wb != nil && isWBTemp(a.Name) {
+		if wb != nil && isWBTemp(a) {
 			continue
 		}
 		if dir.FileSystem.IsPathAllowed(dir.AbsolutePathForChild(a.Name)) {
@@ -426,6 +426,9 @@ func (dir *DirINode) Remove(ctx context.Context, req *fuse.RemoveRequest) error 
 	}
 	asked := dir.markAbsent()
 	err := dir.FileSystem.getDFSConnector().Remove(targetPath)
+	if err == syscall.ENOTEMPTY && wb != nil && wb.removeLeftovers(targetPath) {
+		err = dir.FileSystem.getDFSConnector().Remove(targetPath)
+	}
 	if err == nil {
 		dir.entriesChanged.Store(true)
 		if file != nil {

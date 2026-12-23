@@ -210,6 +210,19 @@ func (fta *FaultTolerantHdfsAccessor) CheckAccess(path string, mode os.FileMode)
 	}
 }
 
+// Asks the namenode whether the file is open for a writer
+func (fta *FaultTolerantHdfsAccessor) UnderConstruction(path string) (bool, error) {
+	op := fta.RetryPolicy.StartOperation()
+	for {
+		open, err := fta.Impl.UnderConstruction(path)
+		if IsSuccessOrNonRetriableError(err) || !op.ShouldRetry("UnderConstruction [%s]: %s", path, err) {
+			return open, err
+		} else if needsReconnect(err) {
+			fta.Impl.Close()
+		}
+	}
+}
+
 // Chown file or directory
 func (fta *FaultTolerantHdfsAccessor) Chown(path string, user, group string) error {
 	op := fta.RetryPolicy.StartOperation()

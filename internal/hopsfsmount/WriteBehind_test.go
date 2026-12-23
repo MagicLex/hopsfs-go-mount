@@ -155,7 +155,7 @@ func TestWriteBehindCloseThenDrainLands(t *testing.T) {
 		names, err := os.ReadDir(e.local(""))
 		require.NoError(t, err)
 		for _, n := range names {
-			assert.False(t, isWBTemp(n.Name()), n.Name())
+			assert.False(t, isWBTemp(Attrs{Name: n.Name()}), n.Name())
 		}
 	})
 }
