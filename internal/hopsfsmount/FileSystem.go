@@ -38,11 +38,12 @@ type FileSystem struct {
 	Clock               Clock                    // interface to get wall clock time
 	FsInfo              FsInfo                   // Usage of HDFS, including capacity, remaining, used sizes.
 
-	closeOnUnmount            []io.Closer     // list of opened files (zip archives) to be closed on unmount
-	closeOnUnmountLock        sync.Mutex      // mutex to protect closeOnUnmount
-	virtualRootCollisions     map[string]bool // Configured virtual root names that collide with a real backend entry at the mount root
-	virtualRootCollisionsLock sync.RWMutex    // guards virtualRootCollisions
-	tracker                   *nodeTracker    // which nodes the kernel holds, and removal of the others
+	closeOnUnmount            []io.Closer         // list of opened files (zip archives) to be closed on unmount
+	closeOnUnmountLock        sync.Mutex          // mutex to protect closeOnUnmount
+	virtualRootCollisions     map[string]bool     // Configured virtual root names that collide with a real backend entry at the mount root
+	virtualRootCollisionsLock sync.RWMutex        // guards virtualRootCollisions
+	tracker                   *nodeTracker        // which nodes the kernel holds, and removal of the others
+	invalidateAttr            func(fs.Node) error // tells the kernel that a node's attributes have changed, nil when not served
 }
 
 // Verify that *FileSystem implements necesary FUSE interfaces
@@ -112,6 +113,7 @@ func (filesystem *FileSystem) Mount(mountPoint string, conf ...fuse.MountOption)
 func (filesystem *FileSystem) Serve(conn *fuse.Conn) error {
 	server := fs.New(conn, nil)
 	filesystem.tracker.start(server.InvalidateEntry)
+	filesystem.invalidateAttr = server.InvalidateNodeAttr
 	return server.Serve(filesystem)
 }
 

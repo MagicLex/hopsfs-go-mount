@@ -43,6 +43,7 @@ type HdfsAccessor interface {
 	EnsureConnected() error                          // Ensures HDFS accessor is connected to the HDFS name node
 	Chown(path string, owner, group string) error    // Changes the owner and group of the file
 	Chmod(path string, mode os.FileMode) error       // Changes the mode of the file
+	Chtimes(path string, mtime time.Time) error      // Changes the modification time of the file, in whole seconds
 	CheckAccess(path string, mode os.FileMode) error // Asks the namenode whether the connection user may access the path with mode (rwx bits); EPERM when not
 	Close() error                                    // Close current meta connection if needed
 	TryReserve() bool                                // Reserves the accessor for the caller's next call if it is free
@@ -117,9 +118,9 @@ func (dfs *HdfsAccessorImpl) connectToNameNodeImpl() (*hdfs.Client, error) {
 	// Performing an attempt to connect to the name node
 	// Colinmar's hdfs implementation has supported the multiple name node connection
 	hdfsOptions := hdfs.ClientOptions{
-		Addresses: dfs.NameNodeAddresses,
-		TLS:       dfs.TLSConfig.TLS,
-		User:      hadoopUserName,
+		Addresses:              dfs.NameNodeAddresses,
+		TLS:                    dfs.TLSConfig.TLS,
+		User:                   hadoopUserName,
 		NamenodeDialTimeout:    NameNodeDialTimeout,
 		NamenodeTCPUserTimeout: NameNodeTCPUserTimeout,
 	}
@@ -320,6 +321,7 @@ func (dfs *HdfsAccessorImpl) attrsFromFileInfo(fileInfo os.FileInfo) Attrs {
 
 	return Attrs{
 		Inode:        fi.FileId(),
+		FileID:       fi.FileId(),
 		Name:         fileInfo.Name(),
 		Mode:         mode,
 		Size:         fi.Length(),
@@ -535,6 +537,18 @@ func (dfs *HdfsAccessorImpl) Rename2(oldPath string, newPath string, options hdf
 }
 
 // Changes the mode of the file
+func (dfs *HdfsAccessorImpl) Chtimes(path string, mtime time.Time) error {
+	dfs.lockHadoopClient()
+	defer dfs.unlockHadoopClient()
+
+	if dfs.MetadataClient == nil {
+		if err := dfs.connectMetadataClient(); err != nil {
+			return unwrapAndTranslateError(err)
+		}
+	}
+	return unwrapAndTranslateError(dfs.MetadataClient.Chtimes(path, mtime, mtime))
+}
+
 func (dfs *HdfsAccessorImpl) Chmod(path string, mode os.FileMode) error {
 	dfs.lockHadoopClient()
 	defer dfs.unlockHadoopClient()
