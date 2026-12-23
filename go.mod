@@ -49,7 +49,7 @@ require (
 	gopkg.in/yaml.v3 v3.0.1 // indirect
 )
 
-replace github.com/colinmarc/hdfs/v2 v2.2.0 => github.com/MagicLex/hopsfs-go-client/v2 v2.6.3-0.20261223060507-066db8fca3b4
+replace github.com/colinmarc/hdfs/v2 v2.2.0 => github.com/MagicLex/hopsfs-go-client/v2 v2.6.3-0.20261223093027-ff823aaa02f5
 
 //replace github.com/colinmarc/hdfs/v2 v2.2.0 => /home/salman/code/hops/hopsfs-go/hopsfs-go-client
 
