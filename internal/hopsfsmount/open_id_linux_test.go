@@ -224,6 +224,7 @@ func openAnother(e *nodeEnv, size int, cached bool, flags fuse.OpenFlags) {
 	if flags.IsReadOnly() && !EnablePageCache {
 		require.NoError(t, err)
 		same(t, saved, e.read(h, size+2), "the program reads")
+		assert.EqualValues(t, size+1, file.attrs().Size)
 		_, err = e.open(file, fuse.OpenReadWrite)
 		require.Equal(t, syscall.ESTALE, err, "a writer beside it does not share the file")
 		e.close(h)

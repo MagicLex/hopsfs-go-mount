@@ -390,6 +390,64 @@ func TestAFirstWriteAfterAnotherClientsSave(t *testing.T) {
 	}
 }
 
+// Another client changes the file after the kernel asked for its size. A program that opens it then
+// and reads as many bytes as fstat gives, as Node's readFileSync does, gets the whole file.
+func TestAnOpenTellsTheNewSize(t *testing.T) {
+	for _, pageCache := range []bool{false, true} {
+		for _, size := range []int{4096, inBlocks} {
+			for _, change := range []string{"longer", "shorter", "appended"} {
+				if change == "appended" && pageCache {
+					continue // the writeback cache, which comes with the page cache, keeps the kernel's own size
+				}
+				told := func(t *testing.T, e *wbEnv) { openTellsTheSize(t, e, change, size) }
+				t.Run(fmt.Sprintf("%s pageCache=%v size=%d", change, pageCache, size), func(t *testing.T) {
+					withoutStagingCopies(t, pageCache, told)
+				})
+				t.Run(fmt.Sprintf("%s staging copies pageCache=%v size=%d", change, pageCache, size), func(t *testing.T) {
+					withStagingCopies(t, pageCache, told)
+				})
+			}
+		}
+	}
+}
+
+func openTellsTheSize(t *testing.T, e *wbEnv, change string, size int) {
+	old := strings.Repeat("o", size)
+	e.writeRemote("f", old)
+	fi, err := os.Stat(e.local("f"))
+	require.NoError(t, err)
+	require.EqualValues(t, size, fi.Size())
+	want := strings.Repeat("s", 2*size)
+	switch change {
+	case "appended":
+		want = old + want
+		w, err := e.ext.Append(e.remote("f"))
+		require.NoError(t, err)
+		_, err = io.WriteString(w, want[size:])
+		require.NoError(t, err)
+		require.NoError(t, w.Close())
+	case "shorter":
+		want = want[:size/2]
+		fallthrough
+	default:
+		e.writeRemote("g", want)
+		require.NoError(t, e.ext.Rename(e.remote("g"), e.remote("f")))
+	}
+	f, err := os.Open(e.local("f"))
+	require.NoError(t, err)
+	defer f.Close()
+	fi, err = f.Stat()
+	require.NoError(t, err)
+	assert.EqualValues(t, len(want), fi.Size(), "fstat after the open")
+	b := make([]byte, fi.Size())
+	n, err := io.ReadFull(f, b)
+	assert.NoError(t, err)
+	assert.True(t, want == string(b[:n]), "the program reads %d of %d bytes, first %.8q", n, len(want), b[:n])
+	rest, err := io.ReadAll(f)
+	require.NoError(t, err)
+	assert.Empty(t, rest, "bytes behind the size")
+}
+
 func TestAFirstUseAfterTheNameIsAnotherFiles(t *testing.T) {
 	for _, pageCache := range []bool{false, true} {
 		for _, change := range []string{"deleted", "replaced", "renamed away", "folder renamed"} {

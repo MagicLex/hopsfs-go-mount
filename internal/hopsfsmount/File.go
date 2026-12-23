@@ -51,6 +51,7 @@ type FileINode struct {
 	fileMutex        sync.Mutex    // serializes Open, Attr and metadata Setattr requests
 	fileProxy        FileProxy     // file proxy. Could be LocalRWFileProxy or RemoteFileProxy
 	fileHandleMutex  sync.Mutex    // mutex for activeHandles slice and fileProxy lifecycle
+	toldSize         atomic.Uint64 // the size the kernel was told last
 	proxyInode       atomic.Uint64 // the file on HopsFS that fileProxy was loaded from, 0 once this mount wrote to it
 	dataMutex        sync.Mutex    // mutex for all I/O operations (read/write/truncate/flush) and isDirty flag
 	isDirty          bool          // tracks if file has unflushed writes (protected by dataMutex)
@@ -105,6 +106,7 @@ func (file *FileINode) Attr(ctx context.Context, a *fuse.Attr) error {
 			attrs.Mtime = fileInfo.ModTime()
 		})
 		attrs := file.shownAttrs()
+		file.toldSize.Store(attrs.Size)
 		return attrs.ConvertAttrToFuse(a)
 	}
 	file.unlockFileHandles()
@@ -125,6 +127,7 @@ func (file *FileINode) Attr(ctx context.Context, a *fuse.Attr) error {
 		logger.Info("Stat successful. Returning from Cache ", logger.Fields{Operation: GetattrFile, Path: file.AbsolutePath(), FileSize: cached.Size, IsDir: cached.Mode.IsDir(), IsRegular: cached.Mode.IsRegular()})
 	}
 	attrs := file.shownAttrs()
+	file.toldSize.Store(attrs.Size)
 	return attrs.ConvertAttrToFuse(a)
 }
 
@@ -159,6 +162,13 @@ func (file *FileINode) Open(ctx context.Context, req *fuse.OpenRequest, resp *fu
 	// if page cache is not enabled then read directly from HopsFS
 	if !EnablePageCache {
 		resp.Flags = fuse.OpenDirectIO
+	}
+	if size := file.attrs().Size; size != file.toldSize.Load() && file.FileSystem.invalidateAttr != nil {
+		// Another client has changed the file since the kernel asked. A program reads as many bytes as
+		// fstat gives, and with the page cache the kernel cuts a read at the size it knows.
+		if err := file.FileSystem.invalidateAttr(file); err != nil && err != fuse.ErrNotCached {
+			logger.Warn("Failed to tell the kernel a file's new size", logger.Fields{Operation: Open, Path: file.AbsolutePath(), FileSize: size, Error: err})
+		}
 	}
 
 	resp.Handle = fuse.HandleID(handle.fhID)
@@ -993,7 +1003,7 @@ func (file *FileINode) NewFileHandle(existsInDFS bool, flags fuse.OpenFlags) (*F
 					return nil, err
 				}
 				if localFile != nil {
-					if err := file.takeOpened(flags); err != nil {
+					if err := file.takeOpened(flags, file.loadedBase); err != nil {
 						localFile.Close()
 						return nil, err
 					}
@@ -1012,7 +1022,12 @@ func (file *FileINode) NewFileHandle(existsInDFS bool, flags fuse.OpenFlags) (*F
 					return nil, err
 				}
 				file.proxyInode.Store(fileID(reader))
-				if err := file.takeOpened(flags); err != nil {
+				var opened *Attrs
+				if sr, ok := reader.(statusReader); ok {
+					status := sr.Status()
+					opened = &status
+				}
+				if err := file.takeOpened(flags, opened); err != nil {
 					reader.Close()
 					return nil, err
 				}
@@ -1032,18 +1047,27 @@ func (file *FileINode) NewFileHandle(existsInDFS bool, flags fuse.OpenFlags) (*F
 }
 
 // takeOpened decides on an open that found another file under the name than the lookup before it:
-// another client saved over it in between. The kernel still has the old one's size. A handle that
-// only reads, past the page cache, does not need it and takes the file that is there now. Any
-// other would cut the file or append at the old end, so ESTALE has the kernel look the name up
-// again, and that needs a new node. Caller holds fileHandleMutex.
-func (file *FileINode) takeOpened(flags fuse.OpenFlags) error {
-	err := sameFile(file.attrs().Inode, file.proxyInode.Load())
-	if err == nil || flags.IsReadOnly() && !EnablePageCache {
-		return nil
+// another client saved over it in between. A handle that only reads, past the page cache, takes the
+// file that is there now. Any other would append at the old end, or have its read cut there, before
+// the kernel knows the new size, so ESTALE has the kernel look the name up again, and that needs a
+// new node.
+//
+// opened is the status of the file the open found. The node takes its size, which Open tells the
+// kernel, also when another client only appended to the file. It keeps the id of the lookup until its
+// next status from HopsFS, so that no writer shares it before the kernel knows the size. Caller holds
+// fileHandleMutex.
+func (file *FileINode) takeOpened(flags fuse.OpenFlags, opened *Attrs) error {
+	known := file.attrs()
+	err := sameFile(known.Inode, file.proxyInode.Load())
+	if err != nil && (!flags.IsReadOnly() || EnablePageCache) {
+		file.proxyInode.Store(0)
+		file.leaveFolder()
+		return err
 	}
-	file.proxyInode.Store(0)
-	file.leaveFolder()
-	return err
+	if opened != nil && (err != nil || opened.Size != known.Size) {
+		file.updateAttrs(func(attrs *Attrs) { attrs.Size, attrs.Mtime = opened.Size, opened.Mtime })
+	}
+	return nil
 }
 
 // leaveFolder takes the node out of its folder, as its name is another file's now.
