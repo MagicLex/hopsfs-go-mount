@@ -35,6 +35,7 @@ type hookedAccessor struct {
 	HdfsAccessor
 	beforeOpen, afterOpen, afterRename, afterList atomic.Pointer[func()]
 	beforeStat                                    atomic.Pointer[func() error]
+	beforeChange                                  atomic.Pointer[func()] // once, right before a delete or a rename
 	stats                                         atomic.Int32
 }
 
@@ -56,7 +57,17 @@ func (h *hookedAccessor) ReadDir(p string) ([]Attrs, error) {
 	return list, err
 }
 
+func (h *hookedAccessor) Remove(p string) error {
+	if hook := h.beforeChange.Swap(nil); hook != nil {
+		(*hook)()
+	}
+	return h.HdfsAccessor.Remove(p)
+}
+
 func (h *hookedAccessor) Rename2(oldPath, newPath string, options hdfs.RenameOptions) error {
+	if hook := h.beforeChange.Swap(nil); hook != nil {
+		(*hook)()
+	}
 	err := h.HdfsAccessor.Rename2(oldPath, newPath, options)
 	if hook := h.afterRename.Swap(nil); hook != nil && err == nil {
 		(*hook)()

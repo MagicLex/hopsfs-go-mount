@@ -7,6 +7,7 @@ package hopsfsmount
 // need from a file: it can be mapped, and its inode stays while the program has it open.
 
 import (
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -189,5 +190,83 @@ func TestARefusedCloseIsNotTriedAgain(t *testing.T) {
 		assert.Equal(t, "theirs", e.readRemote("f"))
 		assert.Len(t, e.conflictFiles("f"), 1)
 		assert.Len(t, e.drain(), 1, "a drain names the file")
+	})
+}
+
+// An upload ends as a conflict while a program still has the file mapped. The kernel sends a page once, and drops
+// it when the mount says no. So the mount takes the page. The program hears of the conflict from its msync, or
+// without one the next program does.
+func TestAMapsPagesAreTakenAfterARefusedUpload(t *testing.T) {
+	for _, msync := range []bool{true, false} {
+		t.Run(fmt.Sprintf("msync=%v", msync), func(t *testing.T) {
+			withPageCache(t, func(e *wbEnv) {
+				e.writeLocal("f", string(make([]byte, 8192)))
+				e.settled()
+				e.atPublish("f", 1, func(_, _ string) { e.writeExternal("f", "theirs") })
+				told := e.inAnotherProcess("f", `
+import time
+libc = ctypes.CDLL(None)
+libc.mmap.restype = ctypes.c_void_p
+m = libc.mmap(None, ctypes.c_size_t(8192), mmap.PROT_READ | mmap.PROT_WRITE, mmap.MAP_SHARED, f.fileno(), ctypes.c_long(0))
+os.pwrite(f.fileno(), b"write", 100)
+f.close()
+while not any(".conflict-" in name for name in os.listdir(os.path.dirname(path))): time.sleep(0.1)
+for at, text in ((0, b"page one"), (4096, b"page two")):
+    ctypes.memmove(m + at, text, 8)
+    if `+map[bool]string{true: "True", false: "False"}[msync]+`: print(libc.msync(ctypes.c_void_p(m + at), ctypes.c_size_t(4096), 4))
+libc.munmap(ctypes.c_void_p(m), ctypes.c_size_t(8192))
+`)
+				var ours string
+				require.Eventually(t, func() bool {
+					e.drain()
+					for _, name := range e.conflictFiles("f") {
+						if b := e.readRemote(name); b[4096:4104] == "page two" {
+							ours = b
+						}
+					}
+					return ours != ""
+				}, 10*time.Second, 100*time.Millisecond, "no conflict file has the last page")
+				assert.Equal(t, "page one", ours[:8], "the page that the kernel sent first after the conflict")
+				assert.Equal(t, "write", ours[100:105])
+				assert.Equal(t, "theirs", e.readRemote("f"))
+				assert.Len(t, e.drain(), 1, "a drain names the file")
+				_, err := os.ReadFile(e.local("f"))
+				if msync {
+					assert.Equal(t, "-1\n-1\n", told, "both calls of msync")
+				} else {
+					assert.ErrorIs(t, err, syscall.EIO)
+				}
+			})
+		})
+	}
+}
+
+// Another program only reads the file. What a map wrote does not wait for that one's close.
+func TestWhatAMapWroteDoesNotWaitForAReader(t *testing.T) {
+	withPageCache(t, func(e *wbEnv) {
+		e.writeLocal("f", string(make([]byte, 4096)))
+		e.settled()
+		reader, err := os.Open(e.local("f"))
+		require.NoError(t, err)
+		defer reader.Close()
+		e.mapped("f")()
+		assert.Eventually(t, func() bool { return len(e.drain()) == 0 && e.readRemote("f")[:3] == "NEW" }, 5*time.Second, 100*time.Millisecond)
+	})
+}
+
+// The queue is full, so the release uploads what the map wrote by itself, and HopsFS has another version. No
+// program hears a release, so the next one to open the file is told.
+func TestARefusedUploadAtTheReleaseIsTold(t *testing.T) {
+	setForTest(t, &WriteBehindMaxFiles, 0)
+	withPageCache(t, func(e *wbEnv) {
+		e.writeExternal("f", string(make([]byte, 4096)))
+		write := e.mapped("f")
+		e.writeExternal("f", "theirs")
+		write()
+		require.Eventually(t, func() bool { return len(e.conflictFiles("f")) == 1 }, 10*time.Second, 100*time.Millisecond)
+		require.Len(t, e.drain(), 1)
+		_, err := os.ReadFile(e.local("f"))
+		assert.ErrorIs(t, err, syscall.EIO)
+		assert.Equal(t, "theirs", e.readRemote("f"))
 	})
 }

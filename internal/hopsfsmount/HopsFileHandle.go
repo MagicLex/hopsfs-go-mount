@@ -114,8 +114,12 @@ func (fh *FileHandle) Read(ctx context.Context, req *fuse.ReadRequest, resp *fus
 // Responds to FUSE Write request
 // Lock order: dataMutex (3) → fileHandleMutex (1) via upgradeHandleForWriting
 func (fh *FileHandle) Write(ctx context.Context, req *fuse.WriteRequest, resp *fuse.WriteResponse) error {
-	if err := fh.File.takeUploadError(); err != nil {
-		return err
+	if req.Flags&fuse.WriteCache == 0 {
+		// The kernel sends a page of a map once, and drops it on an error that no program hears. So such a
+		// write is taken, and the error waits for a program's next call.
+		if err := fh.File.takeUploadError(); err != nil {
+			return err
+		}
 	}
 	fh.File.lockData()
 	defer fh.File.unlockData()
@@ -198,7 +202,7 @@ func (fh *FileHandle) Fsync(ctx context.Context, req *fuse.FsyncRequest) error {
 }
 
 // Closes the handle
-// NOTE: Do NOT call flushToDFS here! Data must be uploaded in Flush(), not Release().
+// NOTE: Do NOT call flushToDFS here for what a Flush has seen! Data must be uploaded in Flush(), not Release().
 // Release() is asynchronous - the kernel does NOT wait for it to complete before
 // returning from close(). Only Flush() is synchronous and guarantees data is uploaded
 // before the close() syscall returns. Calling flushToDFS here would mean retries could
@@ -212,10 +216,12 @@ func (fh *FileHandle) Release(_ context.Context, _ *fuse.ReleaseRequest) error {
 	fh.File.lockData()
 	defer fh.File.unlockData()
 
-	if fh.File.FileSystem.WB != nil && fh.File.isDirty && fh.File.countActiveHandles() == 1 {
+	fh.owed = false
+	if wb := fh.File.FileSystem.WB; wb != nil && fh.File.isDirty && !fh.File.writerOwesFlush() {
 		// A program that closed the file and still had it mapped wrote after its last FLUSH.
 		if err := fh.File.flushToDFS(Close); err != nil {
-			logger.Error("Failed to queue what a map wrote after the close", fh.logInfo(logger.Fields{Operation: Close, Error: err}))
+			wb.notTold(fh.File)
+			logger.Error("Failed to upload what a map wrote after the close", fh.logInfo(logger.Fields{Operation: Close, Error: err}))
 		}
 	}
 

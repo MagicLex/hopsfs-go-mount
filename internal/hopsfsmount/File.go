@@ -54,6 +54,7 @@ type FileINode struct {
 	fileHandleMutex  sync.Mutex    // mutex for activeHandles slice and fileProxy lifecycle
 	toldSize         atomic.Uint64 // the size the kernel was told last
 	proxyInode       atomic.Uint64 // the file on HopsFS that fileProxy was loaded from, 0 once this mount wrote to it
+	held             atomic.Uint64 // the same file while a reader has it open with no local copy, else 0
 	dataMutex        sync.Mutex    // mutex for all I/O operations (read/write/truncate/flush) and isDirty flag
 	isDirty          bool          // tracks if file has unflushed writes (protected by dataMutex)
 	pendingDFSWriter HdfsWriter    // Writer from initial create, reused on first flush to avoid redundant Remove+Recreate
@@ -106,7 +107,7 @@ func (file *FileINode) takeLocalSize() (bool, error) {
 }
 
 // isHeld reports whether a reader here holds the file, with no local copy of it.
-func (file *FileINode) isHeld() bool { return file.proxyInode.Load() != 0 }
+func (file *FileINode) isHeld() bool { return file.held.Load() != 0 }
 
 // refreshHeld asks HopsFS about the name of a file that a reader holds, once its attributes are too
 // old. The caller holds the folder, so a file that is busy with an open, a stat or a first write
@@ -284,6 +285,7 @@ func (file *FileINode) closeStaging() {
 		}
 		file.fileProxy = nil
 		file.proxyInode.Store(0)
+		file.held.Store(0)
 		// Note: Don't reset isDirty here - it's protected by dataMutex, not fileHandleMutex
 		// isDirty should only be cleared by successful flush (which holds dataMutex)
 		logger.Info("Staging file is closed", file.logInfo(logger.Fields{Operation: Close}))
@@ -662,6 +664,16 @@ func (file *FileINode) Setattr(ctx context.Context, req *fuse.SetattrRequest, re
 	path := file.AbsolutePath()
 
 	if req.Valid.Mode() || req.Valid.Uid() || req.Valid.Gid() {
+		if file.left.Load() {
+			// The change goes by path, and the name may be another file's.
+			found, err := file.FileSystem.getDFSConnector().Stat(path)
+			if err != nil && err != syscall.ENOENT {
+				return err
+			}
+			if err != nil || found.Inode != file.held.Load() {
+				return syscall.ESTALE
+			}
+		}
 		file.readAccessCheckedPath = ""
 		defer file.writeAccess.forget()
 	}
@@ -1031,7 +1043,7 @@ func (file *FileINode) NewFileHandle(existsInDFS bool, flags fuse.OpenFlags) (*F
 	if operation == Create {
 		// there must be no existing file handles for create operation
 		if file.fileProxy != nil {
-			return nil, syscall.ESTALE // its first write gave it the name back since the lookup: see keepName
+			return nil, syscall.ESTALE // see Create
 		}
 		if err := file.checkDiskSpace(); err != nil {
 			return nil, err
@@ -1087,6 +1099,7 @@ func (file *FileINode) NewFileHandle(existsInDFS bool, flags fuse.OpenFlags) (*F
 					return nil, err
 				}
 				file.proxyInode.Store(fileID(reader))
+				file.held.Store(fileID(reader))
 				var opened *Attrs
 				if sr, ok := reader.(statusReader); ok {
 					status := sr.Status()
@@ -1126,6 +1139,7 @@ func (file *FileINode) takeOpened(flags fuse.OpenFlags, opened *Attrs) error {
 	err := sameFile(known.Inode, file.proxyInode.Load())
 	if err != nil && (!flags.IsReadOnly() || EnablePageCache) {
 		file.proxyInode.Store(0)
+		file.held.Store(0)
 		file.leaveFolder()
 		return err
 	}
@@ -1145,7 +1159,8 @@ func (file *FileINode) leaveFolder() {
 
 // keepName reports whether the file has its name in its folder. A delete or a rename here finds the
 // file by that name, to keep its close from writing there. So a file that left its folder gets its
-// name back for a write, which then asks HopsFS for it, or takes no write when another node has it.
+// name back for a write, which then asks HopsFS for it. It takes no write when another node has the
+// name, or while a delete or a rename of the name is on its way.
 func (file *FileINode) keepName() bool {
 	if !file.left.Load() {
 		return true
@@ -1158,7 +1173,7 @@ func (file *FileINode) keepName() bool {
 // holdsAnother reports whether a reader here holds a file that is not the one with id inode. Its size and
 // times stay those of the reader's file: the kernel cuts and fills reads by them, and has its pages.
 func (file *FileINode) holdsAnother(inode uint64) bool {
-	return sameFile(file.proxyInode.Load(), inode) != nil
+	return sameFile(file.held.Load(), inode) != nil
 }
 
 // checkReadAccess asks the namenode whether the connection user may read absPath, unless
@@ -1228,6 +1243,7 @@ func (file *FileINode) upgradeHandleForWriting(me *FileHandle, operation string)
 
 		remoteROFileProxy.hdfsReader.Close() // close this read only handle
 		file.fileProxy = &LocalRWFileProxy{localFile: stagingFile, file: file}
+		file.held.Store(0)
 		logger.Info("Open handle upgrade to support RW ", file.logInfo(logger.Fields{Operation: operation}))
 		return nil
 	}

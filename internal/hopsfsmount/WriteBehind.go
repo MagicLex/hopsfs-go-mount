@@ -408,6 +408,15 @@ func (wb *WriteBehind) takeError(p string) error {
 	return nil
 }
 
+// notTold has the next call of a program get the error of file's failed upload: nobody heard it so far.
+func (wb *WriteBehind) notTold(file *FileINode) {
+	wb.mu.Lock()
+	defer wb.mu.Unlock()
+	if e, ok := wb.entries[file.AbsolutePath()]; ok && e.file == file {
+		e.reported = false
+	}
+}
+
 // nextUpload is the place of the first queued entry that no rename takes along now, -1 for none. The
 // others wait in the queue and hold no worker: the rename may itself wait for an upload. Caller holds wb.mu.
 func (wb *WriteBehind) nextUpload() int {

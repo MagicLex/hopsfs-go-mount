@@ -9,6 +9,7 @@ package hopsfsmount
 // those of the pods' mount (HABLE-465).
 
 import (
+	"os"
 	"path"
 	"strings"
 	"sync/atomic"
@@ -28,6 +29,18 @@ func withHeld(t *testing.T, fn func(e *nodeEnv, size int)) {
 	withNodes(t, false, fn)
 }
 
+// withReader runs a case also for a file of which the mount has a local copy, as it does for a small one.
+// The other cases need a file that has none: with a copy the mount asks HopsFS for no status while the file
+// is open, so the file never leaves its folder.
+func withReader(t *testing.T, fn func(e *nodeEnv, size int)) {
+	t.Run("no copy", func(t *testing.T) { withHeld(t, fn) })
+	t.Run("copy", func(t *testing.T) {
+		setForTest(t, &WriteBehindEnabled, true)
+		setForTest(t, &EnablePageCache, true)
+		withNodes(t, true, fn)
+	})
+}
+
 func (e *nodeEnv) stat(file *FileINode) (uint64, error) {
 	file.InvalidateMetadataCache()
 	var a fuse.Attr
@@ -35,12 +48,18 @@ func (e *nodeEnv) stat(file *FileINode) (uint64, error) {
 	return a.Size, err
 }
 
-// left checks the folder on HopsFS once every upload has ended: no file has come back, also not as a conflict.
-func (e *nodeEnv) left(change string) {
+// drained returns once every upload has landed.
+func (e *nodeEnv) drained() {
 	e.t.Helper()
 	unresolved, timedOut := e.root.FileSystem.WB.Drain("", 30*time.Second)
 	assert.False(e.t, timedOut)
 	assert.Empty(e.t, unresolved)
+}
+
+// left checks the folder on HopsFS once every upload has ended: no file has come back, also not as a conflict.
+func (e *nodeEnv) left(change string) {
+	e.t.Helper()
+	e.drained()
 	infos, err := e.ext.ReadDir(e.dir)
 	require.NoError(e.t, err)
 	names := []string{}
@@ -195,7 +214,7 @@ func TestALookupOfAHeldFilesName(t *testing.T) {
 // A lookup holds the folder. So it does not wait for a held file that is busy, such as with the copy for
 // its first write, which takes long for a large file.
 func TestALookupDoesNotWaitForABusyFile(t *testing.T) {
-	withHeld(t, func(e *nodeEnv, size int) {
+	withReader(t, func(e *nodeEnv, size int) {
 		e.put("f", strings.Repeat("o", size))
 		file := e.lookup("f")
 		h, err := e.open(file, fuse.OpenReadWrite)
@@ -220,7 +239,7 @@ func TestALookupDoesNotWaitForABusyFile(t *testing.T) {
 // A save by rename through this mount: the kernel asks for the open file's size when HopsFS has the new
 // file under the name, and the mount has not marked the old one as replaced yet.
 func TestAStatDuringARenameKeepsTheOpenFilesSize(t *testing.T) {
-	withHeld(t, func(e *nodeEnv, size int) {
+	withReader(t, func(e *nodeEnv, size int) {
 		e.put("f", strings.Repeat("o", size))
 		e.put("g", strings.Repeat("s", size+1000))
 		file := e.lookup("f")
@@ -248,7 +267,7 @@ func TestAStatDuringARenameKeepsTheOpenFilesSize(t *testing.T) {
 func TestAListingOlderThanTheOpenKeepsTheFilesNode(t *testing.T) {
 	for _, change := range []string{"deleted", "replaced"} {
 		t.Run(change, func(t *testing.T) {
-			withHeld(t, func(e *nodeEnv, size int) {
+			withReader(t, func(e *nodeEnv, size int) {
 				saved := strings.Repeat("s", size+1)
 				e.put("f", strings.Repeat("o", size))
 				if change == "replaced" {
@@ -306,9 +325,7 @@ func (e *nodeEnv) openInMovedFolder(size int) (*DirINode, *FileINode, *FileHandl
 
 // inAway is what HopsFS has in the moved folder once every upload has ended.
 func (e *nodeEnv) inAway() map[string]string {
-	unresolved, timedOut := e.root.FileSystem.WB.Drain("", 30*time.Second)
-	require.False(e.t, timedOut)
-	require.Empty(e.t, unresolved)
+	e.drained()
 	infos, err := e.ext.ReadDir(path.Join(e.dir, "away"))
 	require.NoError(e.t, err)
 	out := map[string]string{}
@@ -381,6 +398,43 @@ func TestAChangeDuringTheFirstWriteInAMovedFolder(t *testing.T) {
 	}
 }
 
+// A delete or a rename of the same file's name is on its way to HopsFS when the first write starts. It
+// has not found the file, so the write is refused, and the close changes nothing on HopsFS.
+func TestAFirstWriteDuringAChangeInAMovedFolder(t *testing.T) {
+	for _, change := range []string{"deleted", "renamed", "replaced"} {
+		t.Run(change, func(t *testing.T) {
+			withHeld(t, func(e *nodeEnv, size int) {
+				dir, _, h := e.openInMovedFolder(size)
+				e.put("away/g", "content of g")
+				write := func() { assert.Equal(t, syscall.ESTALE, e.write(h, "new")) }
+				e.acc.beforeChange.Store(&write)
+				var err error
+				switch change {
+				case "deleted":
+					err = dir.Remove(ctx, &fuse.RemoveRequest{Name: "f"})
+				case "renamed":
+					err = dir.Rename(ctx, &fuse.RenameRequest{OldName: "f", NewName: "h"}, dir)
+				case "replaced":
+					err = dir.Rename(ctx, &fuse.RenameRequest{OldName: "g", NewName: "f"}, dir)
+				}
+				require.NoError(t, err)
+				assert.Error(t, e.write(h, "new"), "a write after the change")
+				e.close(h)
+				e.drained()
+				if change == "replaced" {
+					same(t, "content of g", e.onHopsFS("away/f"), "f on HopsFS")
+					return
+				}
+				_, err = e.ext.Stat(path.Join(e.dir, "away/f"))
+				assert.ErrorIs(t, err, os.ErrNotExist, "f on HopsFS")
+				if change == "renamed" {
+					same(t, strings.Repeat("o", size), e.onHopsFS("away/h"), "h on HopsFS")
+				}
+			})
+		})
+	}
+}
+
 // A lookup of the same file's name is on its way when the first write starts, and fails after it. The
 // file keeps its name, so its delete is final.
 func TestALookupThatFailsDuringTheFirstWrite(t *testing.T) {
@@ -396,6 +450,33 @@ func TestALookupThatFailsDuringTheFirstWrite(t *testing.T) {
 		require.NoError(e.t, dir.Remove(ctx, &fuse.RemoveRequest{Name: "f"}))
 		e.close(h)
 		assert.Empty(t, e.inAway())
+	})
+}
+
+// The kernel sends a CREATE for a name that its lookup did not find. The open file that had the name
+// got it back in between, so the kernel has to look again, and the file is not touched.
+func TestACreateOfANameThatAnOpenFileGotBack(t *testing.T) {
+	withHeld(t, func(e *nodeEnv, size int) {
+		e.put("f", strings.Repeat("o", size))
+		file := e.lookup("f")
+		require.True(t, file.Register())
+		h, err := e.open(file, fuse.OpenReadWrite)
+		require.NoError(t, err)
+		inode := file.attrs().Inode
+		require.NoError(t, e.ext.Rename(path.Join(e.dir, "f"), path.Join(e.dir, "away")))
+		_, err = e.stat(file)
+		require.NoError(t, err)
+		_, err = e.root.Lookup(ctx, "f")
+		require.Equal(t, syscall.ENOENT, err)
+		require.NoError(t, e.ext.Rename(path.Join(e.dir, "away"), path.Join(e.dir, "f")))
+		require.NoError(t, e.write(h, "new"))
+		_, _, err = e.root.Create(ctx, &fuse.CreateRequest{Name: "f", Mode: 0644, Flags: fuse.OpenReadWrite | fuse.OpenCreate}, &fuse.CreateResponse{})
+		require.Equal(t, syscall.ESTALE, err)
+		assert.True(t, e.lookup("f") == file, "the name is not the open file's")
+		assert.Equal(t, inode, file.attrs().Inode)
+		e.close(h)
+		e.drained()
+		same(t, "new"+strings.Repeat("o", size-3), e.onHopsFS("f"), "f on HopsFS")
 	})
 }
 
@@ -473,4 +554,65 @@ func TestAHeldFileOutlivesItsName(t *testing.T) {
 			})
 		})
 	}
+}
+
+// A program reads a small file, of which the mount has a local copy. Another client saves over it, and a listing
+// here finds the new one. An editor that opens the file then gets the new one, and its save lands there.
+func TestAWriterBesideAReadersCopyGetsTheNewFile(t *testing.T) {
+	setForTest(t, &WriteBehindEnabled, true)
+	setForTest(t, &EnablePageCache, true)
+	withNodes(t, true, func(e *nodeEnv, size int) {
+		old, saved := strings.Repeat("o", size), strings.Repeat("s", size+1)
+		e.put("f", old)
+		file := e.lookup("f")
+		reader, err := e.open(file, fuse.OpenReadOnly)
+		require.NoError(t, err)
+		e.put("f", saved)
+		_, err = e.root.ReadDirAll(ctx)
+		require.NoError(t, err)
+		_, err = e.open(e.lookup("f"), fuse.OpenReadWrite)
+		require.Equal(t, syscall.ESTALE, err, "the kernel looks the name up again")
+		again := e.lookup("f")
+		require.False(t, again == file, "a node of its own for the new file")
+		editor, err := e.open(again, fuse.OpenReadWrite)
+		require.NoError(t, err)
+		same(t, saved, e.read(editor, size+2), "the editor reads")
+		require.NoError(t, e.write(editor, "new"))
+		e.close(editor)
+		same(t, old, e.read(reader, size+2), "the reader reads")
+		e.close(reader)
+		e.drained()
+		same(t, "new"+saved[3:], e.onHopsFS("f"), "f on HopsFS")
+	})
+}
+
+// The file that a program holds has left its folder, as another client saved over it. A chmod of it does not go to
+// the other client's file. When only the folder moved, the file is the same one, and gets it.
+func TestAChmodOfAFileThatLeftItsFolder(t *testing.T) {
+	chmod := func(file *FileINode) error {
+		return file.Setattr(ctx, &fuse.SetattrRequest{Valid: fuse.SetattrMode, Mode: 0600}, &fuse.SetattrResponse{})
+	}
+	withHeld(t, func(e *nodeEnv, size int) {
+		e.put("f", strings.Repeat("o", size))
+		file := e.lookup("f")
+		h, err := e.open(file, fuse.OpenReadOnly)
+		require.NoError(t, err)
+		e.put("f", strings.Repeat("s", size+1))
+		_, err = e.stat(file)
+		require.NoError(t, err)
+		before, err := e.ext.Stat(path.Join(e.dir, "f"))
+		require.NoError(t, err)
+		assert.Equal(t, syscall.ESTALE, chmod(file))
+		after, err := e.ext.Stat(path.Join(e.dir, "f"))
+		require.NoError(t, err)
+		assert.Equal(t, before.Mode(), after.Mode(), "the other client's file")
+		e.close(h)
+
+		_, moved, h := e.openInMovedFolder(size)
+		require.NoError(t, chmod(moved))
+		after, err = e.ext.Stat(path.Join(e.dir, "away/f"))
+		require.NoError(t, err)
+		assert.EqualValues(t, 0600, after.Mode().Perm())
+		e.close(h)
+	})
 }
