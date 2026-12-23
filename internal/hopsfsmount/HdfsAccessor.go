@@ -536,7 +536,7 @@ func (dfs *HdfsAccessorImpl) Rename2(oldPath string, newPath string, options hdf
 	return unwrapAndTranslateError(err)
 }
 
-// Changes the mode of the file
+// Changes the modification time of the file
 func (dfs *HdfsAccessorImpl) Chtimes(path string, mtime time.Time) error {
 	dfs.lockHadoopClient()
 	defer dfs.unlockHadoopClient()
@@ -549,6 +549,7 @@ func (dfs *HdfsAccessorImpl) Chtimes(path string, mtime time.Time) error {
 	return unwrapAndTranslateError(dfs.MetadataClient.Chtimes(path, mtime, mtime))
 }
 
+// Changes the mode of the file
 func (dfs *HdfsAccessorImpl) Chmod(path string, mode os.FileMode) error {
 	dfs.lockHadoopClient()
 	defer dfs.unlockHadoopClient()
