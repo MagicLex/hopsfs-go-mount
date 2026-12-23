@@ -43,7 +43,8 @@ type FileSystem struct {
 	virtualRootCollisions     map[string]bool     // Configured virtual root names that collide with a real backend entry at the mount root
 	virtualRootCollisionsLock sync.RWMutex        // guards virtualRootCollisions
 	tracker                   *nodeTracker        // which nodes the kernel holds, and removal of the others
-	invalidateAttr            func(fs.Node) error // tells the kernel that a node's attributes have changed, nil when not served
+	invalidateAttr            func(fs.Node) error // has the kernel ask for a node's attributes again, nil when not served
+	invalidateData            func(fs.Node) error // has it drop the node's pages too, and waits for those in use
 }
 
 // Verify that *FileSystem implements necesary FUSE interfaces
@@ -113,8 +114,15 @@ func (filesystem *FileSystem) Mount(mountPoint string, conf ...fuse.MountOption)
 func (filesystem *FileSystem) Serve(conn *fuse.Conn) error {
 	server := fs.New(conn, nil)
 	filesystem.tracker.start(server.InvalidateEntry)
-	filesystem.invalidateAttr = server.InvalidateNodeAttr
+	filesystem.useServer(server)
 	return server.Serve(filesystem)
+}
+
+func (filesystem *FileSystem) useServer(server *fs.Server) {
+	// Offset -1 is for the attributes alone. server.InvalidateNodeAttr sends 0, for which the kernel
+	// drops the node's pages too and waits for one that is being read: not from inside a request.
+	filesystem.invalidateAttr = func(node fs.Node) error { return server.InvalidateNodeDataRange(node, -1, 0) }
+	filesystem.invalidateData = server.InvalidateNodeData
 }
 
 // Unmounts the filesysten (invokes fusermount tool)

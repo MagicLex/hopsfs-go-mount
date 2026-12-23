@@ -172,7 +172,7 @@ func (dfs *HdfsAccessorImpl) OpenRead(path string) (ReadSeekCloser, error) {
 	if err != nil {
 		return nil, unwrapAndTranslateError(err)
 	}
-	return NewHdfsReader(reader), nil
+	return NewHdfsReader(reader, dfs.attrsFromFileInfo(reader.Stat())), nil
 }
 
 // Creates new HDFS file

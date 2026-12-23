@@ -26,6 +26,13 @@ func withPageCache(t *testing.T, fn func(t *testing.T, e *openEnv)) {
 	withOpenEnv(t, fn)
 }
 
+// withPageCacheOnly has no staging cache, so an open reads straight from HopsFS, as for a file above 1 MB.
+func withPageCacheOnly(t *testing.T, fn func(t *testing.T, e *openEnv)) {
+	setForTest(t, &EnablePageCache, true)
+	setForTest(t, &StagingCache, nil)
+	withOpenEnv(t, fn)
+}
+
 // saveRemote is another client's save: a new file under the name.
 func (e *openEnv) saveRemote(name, content string) {
 	if err := e.ext.Remove(e.remote(name)); err != nil {
@@ -56,12 +63,9 @@ func (e *openEnv) readOnly(name string) string {
 }
 
 func TestAnOpenSeesWhatAnotherClientSaved(t *testing.T) {
-	for _, cached := range []bool{true, false} { // through the staging cache, or straight from HopsFS
-		t.Run(fmt.Sprintf("stagingCache=%v", cached), func(t *testing.T) {
-			withPageCache(t, func(t *testing.T, e *openEnv) {
-				if !cached {
-					setForTest(t, &StagingCache, nil)
-				}
+	for name, with := range map[string]func(*testing.T, func(*testing.T, *openEnv)){"stagingCache": withPageCache, "remote": withPageCacheOnly} {
+		t.Run(name, func(t *testing.T) {
+			with(t, func(t *testing.T, e *openEnv) {
 				for i, size := range []int{100, 9000, 9000, 50, 70000} {
 					want := strings.Repeat(string(rune('a'+i)), size)
 					e.saveRemote("f", want)
@@ -91,6 +95,50 @@ func TestAppendsOfTwoClientsBothStay(t *testing.T) {
 			want += row
 			require.Equal(t, want, e.readRemote("log"))
 		}
+	})
+}
+
+// A program appends after another client made the file longer, and reads back through the same handle.
+func TestAnAppendIsReadBackWhereItIs(t *testing.T) {
+	withPageCache(t, func(t *testing.T, e *openEnv) {
+		e.saveRemote("f", strings.Repeat("o", 10))
+		e.readOnly("f")
+		theirs, mine := strings.Repeat("s", 20010), strings.Repeat("n", 65536)
+		e.saveRemote("f", theirs)
+		fd, err := syscall.Open(e.local("f"), syscall.O_RDWR|syscall.O_APPEND, 0)
+		require.NoError(t, err)
+		defer syscall.Close(fd)
+		_, err = syscall.Write(fd, []byte(mine))
+		require.NoError(t, err)
+		b := make([]byte, 200000)
+		require.Eventually(t, func() bool {
+			n := 0
+			for {
+				m, err := syscall.Pread(fd, b[n:], int64(n))
+				require.NoError(t, err)
+				if m == 0 {
+					return string(b[:n]) == theirs+mine
+				}
+				n += m
+			}
+		}, 2*time.Second, 5*time.Millisecond)
+	})
+}
+
+// A program takes O_APPEND off its handle, and writes where it seeks to.
+func TestAWriteAfterTheAppendFlagIsTakenOff(t *testing.T) {
+	withPageCache(t, func(t *testing.T, e *openEnv) {
+		e.saveRemote("f", "0123456789")
+		f, err := os.OpenFile(e.local("f"), os.O_RDWR|os.O_APPEND, 0)
+		require.NoError(t, err)
+		_, _, errno := syscall.Syscall(syscall.SYS_FCNTL, f.Fd(), syscall.F_SETFL, 0)
+		require.Zero(t, errno)
+		_, err = syscall.Seek(int(f.Fd()), 0, io.SeekStart)
+		require.NoError(t, err)
+		_, err = syscall.Write(int(f.Fd()), []byte("HEAD"))
+		require.NoError(t, err)
+		require.NoError(t, f.Close())
+		assert.Equal(t, "HEAD456789", e.readRemote("f"))
 	})
 }
 

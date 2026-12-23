@@ -745,12 +745,9 @@ func (file *FileINode) NewFileHandle(existsInDFS bool, flags fuse.OpenFlags) (*F
 					return nil, err
 				}
 				fh.File.fileProxy = &RemoteROFileProxy{hdfsReader: reader, file: file}
-				if EnablePageCache { // Open tells the kernel the size, where the page cache cuts reads at it
-					if a, err := file.FileSystem.getDFSConnector().Stat(absPath); err != nil {
-						logger.Warn("Failed to read a file's size at its open", fh.logInfo(logger.Fields{Operation: operation, Error: err}))
-					} else {
-						file.updateAttrs(func(attrs *Attrs) { attrs.Size, attrs.Mtime, attrs.FileID = a.Size, a.Mtime, a.FileID })
-					}
+				if r, ok := reader.(interface{ Status() Attrs }); ok {
+					a := r.Status()
+					file.updateAttrs(func(attrs *Attrs) { attrs.Size, attrs.Mtime, attrs.FileID = a.Size, a.Mtime, a.FileID })
 				}
 				logger.Info("Opened file, RO handle", fh.logInfo(logger.Fields{Operation: operation, Flags: fh.fileFlags}))
 			}
