@@ -419,6 +419,7 @@ func (file *FileINode) flushAttempt(operation string) error {
 			file.updateAttrs(func(attrs *Attrs) {
 				attrs.Mtime = upstreamInfo.Mtime
 				attrs.Size = upstreamInfo.Size
+				attrs.Inode = upstreamInfo.Inode
 			})
 		}
 	}
@@ -621,7 +622,7 @@ func (file *FileINode) downloadToStaging(stagingFile *os.File, operation string)
 	}
 	defer reader.Close()
 
-	nc, err := io.Copy(stagingFile, reader)
+	nc, err := copyWhole(stagingFile, reader)
 	if err != nil {
 		logger.Error(
 			"Failed to copy content to staging file",
@@ -632,6 +633,37 @@ func (file *FileINode) downloadToStaging(stagingFile *os.File, operation string)
 		fmt.Sprintf("Downloaded a copy to staging dir. %d bytes copied", nc),
 		file.logInfo(logger.Fields{Operation: operation}))
 	return nil
+}
+
+// stagingFromReader makes the staging copy of a deleted file from the reader its handles still
+// hold: the path may be another file's.
+func (file *FileINode) stagingFromReader(reader ReadSeekCloser, operation string) (*os.File, error) {
+	stagingFile, err := file.newStagingFile(operation, false)
+	if err != nil {
+		return nil, err
+	}
+	if r, ok := reader.(*HdfsReader); ok {
+		r.SetDeadline(time.Time{}) // a large file takes longer than one read
+	}
+	if err = reader.Seek(0); err == nil {
+		_, err = copyWhole(stagingFile, reader)
+	}
+	if err != nil {
+		stagingFile.Close()
+		logger.Error("Failed to copy a deleted file to staging", file.logInfo(logger.Fields{Operation: operation, Error: err}))
+		return nil, err
+	}
+	return stagingFile, nil
+}
+
+// copyWhole copies the file. A connection that ends can look like the end of the file: a copy
+// shorter than the file is EIO, since the close would upload it over the file.
+func copyWhole(to io.Writer, reader ReadSeekCloser) (int64, error) {
+	n, err := io.Copy(to, reader)
+	if r, ok := reader.(*HdfsReader); ok && err == nil && n < r.Size() {
+		err = syscall.EIO
+	}
+	return n, err
 }
 
 // NewFileHandle creates new file handle
@@ -669,7 +701,6 @@ func (file *FileINode) NewFileHandle(existsInDFS bool, flags fuse.OpenFlags) (*F
 					return nil, err
 				}
 			}
-			fh.File.fileProxy = file.fileProxy
 			logger.Info("Opened file, Returning existing handle", fh.logInfo(logger.Fields{Operation: operation, Flags: fh.fileFlags}))
 		} else {
 			absPath := file.AbsolutePath()
@@ -695,6 +726,13 @@ func (file *FileINode) NewFileHandle(existsInDFS bool, flags fuse.OpenFlags) (*F
 					)
 					return nil, err
 				}
+				if r, ok := reader.(*HdfsReader); ok && file.attrs().Inode != 0 && r.FileId() != file.attrs().Inode {
+					// Another file took the name since the lookup. The kernel would read it with the old
+					// one's size, so ESTALE has it look the name up again, and that needs a new node.
+					reader.Close()
+					file.leaveFolder()
+					return nil, syscall.ESTALE
+				}
 				fh.File.fileProxy = &RemoteROFileProxy{hdfsReader: reader, file: file}
 				logger.Info("Opened file, RO handle", fh.logInfo(logger.Fields{Operation: operation, Flags: fh.fileFlags}))
 			}
@@ -708,6 +746,14 @@ func (file *FileINode) NewFileHandle(existsInDFS bool, flags fuse.OpenFlags) (*F
 	file.activeHandles = append(file.activeHandles, fh)
 
 	return fh, nil
+}
+
+// leaveFolder takes the node out of its folder, as its name is another file's now.
+func (file *FileINode) leaveFolder() {
+	name, parent := file.nameAndParent()
+	if dir := baseOf(parent); dir != nil && dir.removeChildIfSame(name, file) {
+		dir.FileSystem.tracker.retire(&file.trackedNode)
+	}
 }
 
 // checkReadAccess asks the namenode whether the connection user may read absPath, unless
@@ -757,12 +803,6 @@ func (file *FileINode) upgradeHandleForWriting(me *FileHandle, operation string)
 		// No need to lock other handles - they're all blocked by the same dataMutex
 		// that the caller (Write/Truncate) already holds
 
-		if file.unlinked.Load() {
-			// The staging copy would be loaded from the path.
-			logger.Warn("Write to a deleted file that has no staging copy", file.logInfo(logger.Fields{Operation: operation}))
-			return syscall.EIO
-		}
-
 		remoteROFileProxy, _ := file.fileProxy.(*RemoteROFileProxy)
 		if err := file.checkDiskSpace(); err != nil {
 			return err
@@ -773,7 +813,13 @@ func (file *FileINode) upgradeHandleForWriting(me *FileHandle, operation string)
 		// the staging copy cannot be made: the file stays readable and a later
 		// write tries the switch again.
 		file.fileProxy = nil
-		stagingFile, err := file.createStagingFile("Open", true)
+		var stagingFile *os.File
+		var err error
+		if file.unlinked.Load() {
+			stagingFile, err = file.stagingFromReader(remoteROFileProxy.hdfsReader, operation)
+		} else {
+			stagingFile, err = file.createStagingFile("Open", true)
+		}
 		if err != nil {
 			file.fileProxy = remoteROFileProxy
 			return err

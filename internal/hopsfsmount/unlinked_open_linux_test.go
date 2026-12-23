@@ -12,6 +12,7 @@ import (
 	"os"
 	"path"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -34,6 +35,15 @@ func (e *openEnv) readRemote(name string) string {
 	b, err := e.ext.ReadFile(e.remote(name))
 	require.NoError(e.t, err)
 	return string(b)
+}
+
+// writeRemote makes the file through the other client, so this mount has no copy of it.
+func (e *openEnv) writeRemote(name, content string) {
+	w, err := e.ext.Create(e.remote(name))
+	require.NoError(e.t, err)
+	_, err = io.WriteString(w, content)
+	require.NoError(e.t, err)
+	require.NoError(e.t, w.Close())
 }
 
 func (e *openEnv) writeLocal(name, content string) {
@@ -216,4 +226,175 @@ func refusedChange(t *testing.T, e *openEnv, onHopsFS, rename bool) {
 	}
 	require.NoError(t, f.Close())
 	assert.Equal(t, "OLD BYTES", e.readRemote("ro/f"))
+}
+
+// A file with no staging copy, since it is large or the node's disk is full, is read from HopsFS
+// until its first write. Before the first use its name may go to another file. With the page cache
+// on, as in a pod, the kernel sends a write only at the close. The program goes on with the file it
+// opened, as on a local disk.
+func withoutStagingCopies(t *testing.T, pageCache bool, fn func(t *testing.T, e *openEnv)) {
+	limit, enabled := StagingCacheMaxFileSize, EnablePageCache
+	StagingCacheMaxFileSize, EnablePageCache = 1, pageCache
+	t.Cleanup(func() { StagingCacheMaxFileSize, EnablePageCache = limit, enabled })
+	withOpenEnv(t, fn)
+}
+
+const inBlocks = 100 * 1024 // more than HopsFS stores in its database
+
+func TestAFirstUseAfterTheNameIsAnotherFiles(t *testing.T) {
+	for _, pageCache := range []bool{false, true} {
+		for _, change := range []string{"deleted", "replaced", "renamed away", "folder renamed"} {
+			for _, write := range []bool{false, true} {
+				for _, size := range []int{4096, inBlocks} {
+					t.Run(fmt.Sprintf("%s pageCache=%v write=%v size=%d", change, pageCache, write, size), func(t *testing.T) {
+						withoutStagingCopies(t, pageCache, func(t *testing.T, e *openEnv) { firstUse(t, e, change, write, size) })
+					})
+				}
+			}
+		}
+	}
+}
+
+// The datanodes drop the blocks of a deleted file some time after the delete.
+func TestAFirstUseHalfAMinuteAfterTheDelete(t *testing.T) {
+	withoutStagingCopies(t, true, func(t *testing.T, e *openEnv) {
+		e.writeRemote("f", strings.Repeat("o", inBlocks))
+		f, err := os.Open(e.local("f"))
+		require.NoError(t, err)
+		defer f.Close()
+		require.NoError(t, os.Remove(e.local("f")))
+		e.writeLocal("f", strings.Repeat("s", inBlocks))
+		time.Sleep(30 * time.Second)
+		b, err := io.ReadAll(f)
+		t.Logf("read %d bytes, first %.4q, error %v", len(b), b, err)
+		assert.Zero(t, strings.Count(string(b), "s"), "bytes of the new file")
+		assert.True(t, err != nil || len(b) == inBlocks, "a short read has an error")
+	})
+}
+
+func firstUse(t *testing.T, e *openEnv, change string, write bool, size int) {
+	want, saved := strings.Repeat("o", size), strings.Repeat("s", size+1)
+	require.NoError(t, os.Mkdir(e.local("d"), 0755))
+	e.writeRemote("d/f", want)
+	f, err := os.OpenFile(e.local("d/f"), os.O_RDWR, 0)
+	require.NoError(t, err)
+	defer f.Close()
+	second, err := os.Open(e.local("d/f")) // reads through the same reader
+	require.NoError(t, err)
+	defer second.Close()
+	update := func() {
+		_, err := f.WriteAt([]byte(strings.Repeat("n", 4096)), 0) // a whole page: the kernel reads nothing first
+		require.NoError(t, err)
+		want = strings.Repeat("n", 4096) + want[4096:]
+	}
+	if write && EnablePageCache {
+		update()
+	}
+	left := map[string]string{"d/f": saved}
+	switch change {
+	case "deleted":
+		require.NoError(t, os.Remove(e.local("d/f")))
+		delete(left, "d/f")
+	case "replaced":
+		e.writeLocal("d/f.tmp", saved)
+		require.NoError(t, os.Rename(e.local("d/f.tmp"), e.local("d/f")))
+	case "renamed away":
+		require.NoError(t, os.Rename(e.local("d/f"), e.local("d/f.bak")))
+		e.writeLocal("d/f", saved)
+	case "folder renamed":
+		require.NoError(t, os.Rename(e.local("d"), e.local("away")))
+		require.NoError(t, os.Mkdir(e.local("d"), 0755))
+		e.writeLocal("d/f", saved)
+	}
+	if write && !EnablePageCache {
+		update()
+	}
+	require.NoError(t, f.Sync())
+	for _, h := range []*os.File{f, second} {
+		b, err := io.ReadAll(h)
+		require.NoError(t, err)
+		assert.True(t, want == string(b), "the program reads %d bytes of its %d, first %.8q", len(b), size, b)
+	}
+	require.NoError(t, second.Close())
+	require.NoError(t, f.Close())
+	switch change {
+	case "renamed away":
+		left["d/f.bak"] = want
+	case "folder renamed":
+		left["away/f"] = want
+	}
+	for name, content := range left {
+		assert.True(t, content == e.readRemote(name), "HopsFS holds the right bytes in %s", name)
+	}
+	if change == "deleted" {
+		_, err := e.ext.Stat(e.remote("d/f"))
+		assert.ErrorIs(t, err, os.ErrNotExist)
+	}
+}
+
+// Each version is one letter and has its own length. Every open reads one whole version.
+func TestOpensDuringSaves(t *testing.T) {
+	for _, pageCache := range []bool{false, true} {
+		t.Run(fmt.Sprintf("pageCache=%v", pageCache), func(t *testing.T) {
+			withoutStagingCopies(t, pageCache, opensDuringSaves)
+		})
+	}
+}
+
+func opensDuringSaves(t *testing.T, e *openEnv) {
+	size := func(v int) int { return inBlocks + v%7*1000 }
+	save := func(v int) {
+		e.writeLocal("f.tmp", strings.Repeat(string(rune('a'+v%7)), size(v)))
+		require.NoError(t, os.Rename(e.local("f.tmp"), e.local("f")))
+	}
+	save(0)
+	done := make(chan struct{})
+	var readers sync.WaitGroup
+	for r := 0; r < 3; r++ {
+		readers.Add(1)
+		go func() {
+			defer readers.Done()
+			for opens := 0; ; opens++ {
+				select {
+				case <-done:
+					assert.Greater(t, opens, 10)
+					return
+				default:
+				}
+				b, err := os.ReadFile(e.local("f"))
+				if !assert.NoError(t, err) || !assert.NotEmpty(t, b) {
+					return
+				}
+				if v := int(b[0] - 'a'); !assert.Equal(t, size(v), len(b), "version %d", v) ||
+					!assert.Equal(t, len(b), strings.Count(string(b), string(b[:1])), "one version") {
+					return
+				}
+			}
+		}()
+	}
+	for v := 1; v <= 20; v++ {
+		save(v)
+	}
+	close(done)
+	readers.Wait()
+}
+
+// The mount's own upload gives a file a new id: the next open is no other file.
+func TestAnOpenAfterTheMountsOwnUploadKeepsTheNode(t *testing.T) {
+	withoutStagingCopies(t, false, func(t *testing.T, e *openEnv) {
+		e.writeLocal("f", strings.Repeat("a", inBlocks))
+		f, err := os.OpenFile(e.local("f"), os.O_RDWR, 0)
+		require.NoError(t, err)
+		_, err = f.WriteAt([]byte("b"), 0)
+		require.NoError(t, err)
+		require.NoError(t, f.Close())
+		before, err := os.Stat(e.local("f"))
+		require.NoError(t, err)
+		b, err := os.ReadFile(e.local("f"))
+		require.NoError(t, err)
+		assert.True(t, "b"+strings.Repeat("a", inBlocks-1) == string(b))
+		after, err := os.Stat(e.local("f"))
+		require.NoError(t, err)
+		assert.True(t, os.SameFile(before, after), "the open changed the file's inode")
+	})
 }

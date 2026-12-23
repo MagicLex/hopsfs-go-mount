@@ -5,6 +5,7 @@ package hopsfsmount
 import (
 	"fmt"
 	"syscall"
+	"time"
 
 	"github.com/colinmarc/hdfs/v2"
 	"hopsworks.ai/hopsfsmount/internal/hopsfsmount/logger"
@@ -49,6 +50,27 @@ func (hr *HdfsReader) Position() (int64, error) {
 		return 0, unwrapAndTranslateError(err)
 	}
 	return actualPos, nil
+}
+
+// FileId is the id of the file that was opened
+func (hr *HdfsReader) FileId() uint64 {
+	return hr.BackendReader.Stat().(*hdfs.FileInfo).FileId()
+}
+
+// Size is the length of the file when it was opened
+func (hr *HdfsReader) Size() int64 {
+	return hr.BackendReader.Stat().Size()
+}
+
+// SetDeadline bounds the reads from here on. The zero time takes the bound away.
+func (hr *HdfsReader) SetDeadline(t time.Time) {
+	hr.BackendReader.SetDeadline(t)
+}
+
+// Relocate asks where the file's blocks are now. path is the name the file has now: another file
+// there is an error, and the reader stays as it is.
+func (hr *HdfsReader) Relocate(path string) error {
+	return unwrapAndTranslateError(hr.BackendReader.Relocate(path))
 }
 
 // Closes the stream
