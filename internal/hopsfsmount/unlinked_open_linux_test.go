@@ -186,17 +186,34 @@ func TestACloseOfADeletedFileLeavesTheNewOneOpen(t *testing.T) {
 	})
 }
 
-// HopsFS refuses the delete: the file is as before, and its close uploads it.
-func TestARefusedDeleteOfAnOpenFileLosesNothing(t *testing.T) {
-	withOpenEnv(t, func(t *testing.T, e *openEnv) {
-		require.NoError(t, os.Mkdir(e.local("ro"), 0755))
-		f := e.openChanged("ro/f", true)
-		defer f.Close()
-		require.NoError(t, e.ext.Chmod(e.remote("ro"), 0555))
-		t.Cleanup(func() { e.ext.Chmod(e.remote("ro"), 0755) })
+// HopsFS refuses the delete, or the rename over it: the file is as before, and its close uploads it.
+func TestARefusedChangeOfAnOpenFileLosesNothing(t *testing.T) {
+	for _, onHopsFS := range []bool{false, true} {
+		for _, rename := range []bool{false, true} {
+			t.Run(fmt.Sprintf("onHopsFS=%v rename=%v", onHopsFS, rename), func(t *testing.T) {
+				withOpenEnv(t, func(t *testing.T, e *openEnv) {
+					refusedChange(t, e, onHopsFS, rename)
+				})
+			})
+		}
+	}
+}
+
+func refusedChange(t *testing.T, e *openEnv, onHopsFS, rename bool) {
+	require.NoError(t, os.Mkdir(e.local("ro"), 0755))
+	f := e.openChanged("ro/f", onHopsFS)
+	defer f.Close()
+	e.writeLocal("other", "new")
+	require.NoError(t, e.ext.Chmod(e.remote("ro"), 0555))
+	defer e.ext.Chmod(e.remote("ro"), 0755)
+	if rename {
+		require.Error(t, os.Rename(e.local("other"), e.local("ro/f")))
+	} else {
 		require.Error(t, os.Remove(e.local("ro/f")))
+	}
+	if onHopsFS { // its close makes the file again, which the folder has to allow
 		require.NoError(t, e.ext.Chmod(e.remote("ro"), 0755))
-		require.NoError(t, f.Close())
-		assert.Equal(t, "OLD BYTES", e.readRemote("ro/f"))
-	})
+	}
+	require.NoError(t, f.Close())
+	assert.Equal(t, "OLD BYTES", e.readRemote("ro/f"))
 }
