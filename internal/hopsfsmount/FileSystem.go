@@ -121,8 +121,15 @@ func (filesystem *FileSystem) Mount(mountPoint string, conf ...fuse.MountOption)
 func (filesystem *FileSystem) Serve(conn *fuse.Conn) error {
 	server := fs.New(conn, nil)
 	filesystem.tracker.start(server.InvalidateEntry)
-	filesystem.invalidateAttr = server.InvalidateNodeAttr
+	filesystem.invalidateAttr = attrInvalidator(server)
 	return server.Serve(filesystem)
+}
+
+// attrInvalidator tells the kernel to ask for a node's attributes again. The offset of -1 is for the
+// attributes alone: from 0 on, as InvalidateNodeAttr sends it, the kernel also drops the file's pages
+// and waits for each one in use, which an open may not do.
+func attrInvalidator(server *fs.Server) func(fs.Node) error {
+	return func(node fs.Node) error { return server.InvalidateNodeDataRange(node, -1, 0) }
 }
 
 // Unmounts the filesysten (invokes fusermount tool)

@@ -32,7 +32,7 @@ func mountForTest(t testing.TB, filesys fs.FS, pollDir string, options ...fuse.M
 	}
 	mnt, err := fstestutil.MountedFuncT(t, func(mnt *fstestutil.Mount) fs.FS {
 		if f, ok := filesys.(*FileSystem); ok {
-			f.invalidateAttr = mnt.Server.InvalidateNodeAttr // as Serve does it
+			f.invalidateAttr = attrInvalidator(mnt.Server) // as Serve does it
 		}
 		return filesys
 	}, nil, options...)
