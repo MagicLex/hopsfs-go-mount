@@ -263,6 +263,9 @@ func (dir *DirINode) Mkdir(ctx context.Context, req *fuse.MkdirRequest) (fs.Node
 			DFSUserName:  userName,
 			DFSGroupName: groupName,
 		})
+	if made, ok := newInode.(*DirINode); ok && req.Mode&0o300 == 0o300 {
+		made.writeAccess.pass(dir.FileSystem, targetPath) // this user owns it
+	}
 	return newInode, nil
 }
 
@@ -280,6 +283,11 @@ func (dir *DirINode) Create(ctx context.Context, req *fuse.CreateRequest, resp *
 	}
 	if err := dir.checkNewName(Create, req.Name); err != nil {
 		return nil, nil, err
+	}
+	if dir.FileSystem.WB != nil { // without it the create below asks HopsFS
+		if err := dir.checkWriteAccess(dir.AbsolutePath()); err != nil {
+			return nil, nil, err
+		}
 	}
 	req.Mode = ComputePermissions(req.Mode)
 	logger.Info("Creating a new file", logger.Fields{Operation: Create, Path: targetPath, Mode: req.Mode, Flags: req.Flags})
@@ -478,6 +486,9 @@ func (dir *DirINode) Setattr(ctx context.Context, req *fuse.SetattrRequest, resp
 		return syscall.ENOTSUP
 	}
 
+	if req.Valid.Mode() || req.Valid.Uid() || req.Valid.Gid() {
+		defer dir.writeAccess.forget()
+	}
 	if req.Valid.Mode() {
 		if err := ChmodOp(&dir.attrCache, dir.FileSystem, path, req, resp); err != nil {
 			logger.Warn("Setattr (chmod) failed. ", logger.Fields{Operation: Chmod, Path: path, Mode: req.Mode})

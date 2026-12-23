@@ -35,6 +35,35 @@ type countingAccessor struct {
 	lists     map[string]int
 	onList    func(path string)
 	onListed  func(path string)
+	accesses  map[string]int
+	onAccess  func(path string, answered bool)
+}
+
+// CheckAccess runs onAccess before HopsFS is asked and once it has answered.
+func (c *countingAccessor) CheckAccess(p string, mode os.FileMode) error {
+	c.mu.Lock()
+	if c.accesses == nil {
+		c.accesses = map[string]int{}
+	}
+	c.accesses[p]++
+	hook := c.onAccess
+	c.mu.Unlock()
+	if hook == nil {
+		return c.HdfsAccessor.CheckAccess(p, mode)
+	}
+	hook(p, false)
+	err := c.HdfsAccessor.CheckAccess(p, mode)
+	hook(p, true)
+	return err
+}
+
+func (c *countingAccessor) checks() (n int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, k := range c.accesses {
+		n += k
+	}
+	return n
 }
 
 func (c *countingAccessor) ReadDir(p string) ([]Attrs, error) {

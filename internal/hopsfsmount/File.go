@@ -66,6 +66,7 @@ type FileINode struct {
 
 	readAccessCheckedPath string    // path the last passed checkReadAccess was for (protected by fileMutex)
 	readAccessCheckedAt   time.Time // when it passed (protected by fileMutex)
+	writeAccess           passedCheck
 }
 
 // Verify that *File implements necesary FUSE interfaces
@@ -143,6 +144,11 @@ func (file *FileINode) Open(ctx context.Context, req *fuse.OpenRequest, resp *fu
 			return nil, syscall.EROFS
 		}
 		if err := file.takeUploadError(); err != nil {
+			return nil, err
+		}
+	}
+	if !req.Flags.IsReadOnly() {
+		if err := file.checkWriteAccess(); err != nil {
 			return nil, err
 		}
 	}
@@ -630,6 +636,10 @@ func (file *FileINode) Setattr(ctx context.Context, req *fuse.SetattrRequest, re
 
 	path := file.AbsolutePath()
 
+	if req.Valid.Mode() || req.Valid.Uid() || req.Valid.Gid() {
+		file.readAccessCheckedPath = ""
+		defer file.writeAccess.forget()
+	}
 	if req.Valid.Mode() {
 		if err := ChmodOp(&file.attrCache, file.FileSystem, path, req, resp); err != nil {
 			return err
@@ -682,6 +692,10 @@ func (file *FileINode) truncateWithoutHandle(ctx context.Context, size int64) er
 	}
 
 	file.lockFile()
+	if err := file.checkWriteAccess(); err != nil {
+		file.unlockFile()
+		return err
+	}
 	own, err := file.NewFileHandle(true, fuse.OpenReadOnly)
 	gone := file.unlinked.Load() && !file.heldBeside(own) // as in Open
 	if gone && own != nil {

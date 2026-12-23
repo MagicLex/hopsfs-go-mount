@@ -35,6 +35,7 @@ type baseDirNode struct {
 	appeared      uint64          // raised when a name may have appeared on HopsFS with no node here
 	negativeDrain uint64          // FileSystem.drains the negative cache was filled under
 	unlistable    bool            // HopsFS refused the user a listing
+	writeAccess   passedCheck
 	trackedNode
 }
 

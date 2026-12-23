@@ -328,14 +328,18 @@ func TestWriteBehindErrorStaysUntilResolved(t *testing.T) {
 		_, err := os.ReadDir(e.local("ro"))
 		require.NoError(t, err)
 		// The temp's create fails in a directory the user may not write.
+		w, err := os.Create(e.local("ro/e.txt"))
+		require.NoError(t, err)
 		require.NoError(t, e.ext.Chmod(ro, 0555))
-		e.writeLocal("ro/e.txt", "data")
+		_, err = w.WriteString("data")
+		require.NoError(t, err)
+		require.NoError(t, w.Close())
 		require.Len(t, e.drain(), 1)
 		// The next op on the path reports the error once (open or stat, whichever comes first);
 		// reading it changes nothing: fsync and drain keep failing.
 		var f *os.File
 		for i := 0; i < 2 && f == nil; i++ {
-			f, _ = os.OpenFile(e.local("ro/e.txt"), os.O_RDWR, 0)
+			f, _ = os.Open(e.local("ro/e.txt"))
 		}
 		require.NotNil(t, f)
 		assert.Error(t, f.Sync())
