@@ -918,7 +918,7 @@ func prepare(t *testing.T, client HdfsAccessor, dataSize int, diskTestFile strin
 func testSeeks(t *testing.T, client HdfsAccessor, diskTestFile string, dfsTestFile string) {
 	fileInfo, _ := os.Stat(diskTestFile)
 	diskReader, _ := os.Open(diskTestFile)
-	dfsReader, err := client.OpenRead(dfsTestFile, 0)
+	dfsReader, err := client.OpenRead(dfsTestFile)
 	if err != nil {
 		t.Fatalf("Failed %v", err)
 	}

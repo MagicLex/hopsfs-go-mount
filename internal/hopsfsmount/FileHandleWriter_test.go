@@ -146,7 +146,7 @@ func openExistingFileReadOnly(t *testing.T, name string) (*FileHandle, *MockHdfs
 	file := root.(*DirINode).addOrUpdateChildInodeAttrs("unit_test", name, Attrs{Name: name, Mode: os.FileMode(0644)}).(*FileINode)
 
 	reader := &MockReadSeekCloserWithPseudoRandomContent{FileSize: 5, ReaderStats: &ReaderStats{}}
-	hdfsAccessor.EXPECT().OpenRead("/"+name, gomock.Any()).Return(reader, nil)
+	hdfsAccessor.EXPECT().OpenRead("/"+name).Return(reader, nil)
 	h, err := file.Open(nil, &fuse.OpenRequest{Flags: fuse.OpenReadWrite}, &fuse.OpenResponse{})
 	assert.Nil(t, err)
 	return h.(*FileHandle), hdfsAccessor, reader
@@ -159,7 +159,7 @@ func openExistingFileReadOnly(t *testing.T, name string) (*FileHandle, *MockHdfs
 func TestTruncateReturnsTheErrorOfAFailedSwitchToStaging(t *testing.T) {
 	fileHandle, hdfsAccessor, reader := openExistingFileReadOnly(t, "existing")
 
-	hdfsAccessor.EXPECT().OpenRead("/existing", gomock.Any()).Return(nil, syscall.EIO)
+	hdfsAccessor.EXPECT().OpenRead("/existing").Return(nil, syscall.EIO)
 	assert.Equal(t, syscall.EIO, fileHandle.Truncate(0))
 
 	assert.False(t, reader.IsClosed)
@@ -181,11 +181,11 @@ func TestWriteReturnsTheErrorOfAFailedSwitchToStaging(t *testing.T) {
 		return err
 	}
 
-	hdfsAccessor.EXPECT().OpenRead("/existing", gomock.Any()).Return(nil, syscall.EIO)
+	hdfsAccessor.EXPECT().OpenRead("/existing").Return(nil, syscall.EIO)
 	assert.Equal(t, syscall.EIO, write())
 	assert.False(t, reader.IsClosed)
 
-	hdfsAccessor.EXPECT().OpenRead("/existing", gomock.Any()).Return(&MockReadSeekCloserWithPseudoRandomContent{FileSize: 5, ReaderStats: &ReaderStats{}}, nil)
+	hdfsAccessor.EXPECT().OpenRead("/existing").Return(&MockReadSeekCloserWithPseudoRandomContent{FileSize: 5, ReaderStats: &ReaderStats{}}, nil)
 	assert.Nil(t, write())
 	assert.True(t, reader.IsClosed)
 	_, staged := fileHandle.File.fileProxy.(*LocalRWFileProxy)
@@ -199,7 +199,7 @@ func TestWriteClosesTheReaderOfAFailedDownloadToStaging(t *testing.T) {
 	download := NewMockReadSeekCloser(gomock.NewController(t))
 	download.EXPECT().Read(gomock.Any()).Return(0, syscall.EIO)
 	download.EXPECT().Close().Return(nil)
-	hdfsAccessor.EXPECT().OpenRead("/existing", gomock.Any()).Return(download, nil)
+	hdfsAccessor.EXPECT().OpenRead("/existing").Return(download, nil)
 
 	err := fileHandle.Write(nil, &fuse.WriteRequest{Data: []byte("hello world"), Offset: int64(0)}, &fuse.WriteResponse{})
 	assert.Equal(t, syscall.EIO, err)
@@ -253,7 +253,7 @@ func TestFlushFile(t *testing.T) {
 	hdfsAccessor.EXPECT().TryReserve().Return(true).AnyTimes()
 	readSeekCloser := NewMockReadSeekCloser(mockCtrl)
 
-	hdfsAccessor.EXPECT().OpenRead("/testWriteFile_2", gomock.Any()).Return(readSeekCloser, nil).AnyTimes()
+	hdfsAccessor.EXPECT().OpenRead("/testWriteFile_2").Return(readSeekCloser, nil).AnyTimes()
 	readSeekCloser.EXPECT().Read(gomock.Any()).Return(0, io.EOF).AnyTimes()
 	readSeekCloser.EXPECT().Seek(gomock.Any()).Return(nil).AnyTimes()
 	readSeekCloser.EXPECT().Position().Return(int64(0), nil).AnyTimes()

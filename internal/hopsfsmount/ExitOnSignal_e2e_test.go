@@ -234,7 +234,7 @@ func assertInHopsFS(t *testing.T, accessor HdfsAccessor, path string, size int64
 	if int64(attrs.Size) != size {
 		t.Fatalf("%s in HopsFS has %d bytes, want %d", path, attrs.Size, size)
 	}
-	r, err := accessor.OpenRead(path, 0)
+	r, err := accessor.OpenRead(path)
 	if err != nil {
 		t.Fatalf("open of %s in HopsFS failed: %v", path, err)
 	}

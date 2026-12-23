@@ -87,11 +87,11 @@ func (c *countingAccessor) Stat(p string) (Attrs, error) {
 	return c.HdfsAccessor.Stat(p)
 }
 
-func (c *countingAccessor) OpenRead(p string, size uint64) (ReadSeekCloser, error) {
+func (c *countingAccessor) OpenRead(p string) (ReadSeekCloser, error) {
 	c.mu.Lock()
 	c.opens[p]++
 	c.mu.Unlock()
-	r, err := c.HdfsAccessor.OpenRead(p, size)
+	r, err := c.HdfsAccessor.OpenRead(p)
 	if err != nil {
 		return nil, err
 	}

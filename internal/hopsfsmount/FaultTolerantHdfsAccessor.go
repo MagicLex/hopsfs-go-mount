@@ -40,10 +40,10 @@ func (fta *FaultTolerantHdfsAccessor) EnsureConnected() error {
 }
 
 // Opens HDFS file for reading
-func (fta *FaultTolerantHdfsAccessor) OpenRead(path string, size uint64) (ReadSeekCloser, error) {
+func (fta *FaultTolerantHdfsAccessor) OpenRead(path string) (ReadSeekCloser, error) {
 	op := fta.RetryPolicy.StartOperation()
 	for {
-		result, err := fta.Impl.OpenRead(path, size)
+		result, err := fta.Impl.OpenRead(path)
 		if err == nil {
 			return result, nil
 		}

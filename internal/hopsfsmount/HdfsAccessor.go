@@ -26,7 +26,7 @@ var hadoopUserName string
 var hadoopUserID uint32 = 0
 
 type HdfsAccessor interface {
-	OpenRead(path string, size uint64) (ReadSeekCloser, error) // Opens HDFS file for reading; size is the one last seen, a hint
+	OpenRead(path string) (ReadSeekCloser, error) // Opens HDFS file for reading
 	CreateFile(path string,
 		mode os.FileMode, overwrite bool) (HdfsWriter, error) // Opens HDFS file for writing
 	CreateFileWithGroup(path string,
@@ -152,9 +152,8 @@ func (dfs *HdfsAccessorImpl) connectToNameNodeImpl() (*hdfs.Client, error) {
 	}
 }
 
-// Opens HDFS file for reading. A small size lets the client open and read the
-// file with one namenode call; a wrong one costs a call.
-func (dfs *HdfsAccessorImpl) OpenRead(path string, size uint64) (ReadSeekCloser, error) {
+// Opens HDFS file for reading. The reader keeps this file, whatever happens to its path.
+func (dfs *HdfsAccessorImpl) OpenRead(path string) (ReadSeekCloser, error) {
 	// Blocking read. This is to reduce the connections pressue on hadoop-name-node
 	dfs.lockHadoopClient()
 	defer dfs.unlockHadoopClient()
@@ -166,7 +165,7 @@ func (dfs *HdfsAccessorImpl) OpenRead(path string, size uint64) (ReadSeekCloser,
 	}
 
 	startTime := time.Now()
-	reader, err := dfs.MetadataClient.OpenWithSize(path, int64(size))
+	reader, err := dfs.MetadataClient.OpenLocated(path)
 	duration := time.Since(startTime)
 
 	logger.Debug("Backend OpenRead", logger.Fields{Operation: Open, Path: path, Duration: fmt.Sprintf("%.3fms", duration.Seconds()*1000)})
@@ -188,7 +187,7 @@ func logOneCallError(path string, err error) {
 	fields := logger.Fields{Operation: Open, Path: path, Error: err}
 	if !errors.Is(err, os.ErrPermission) {
 		warnOneCallOnce.Do(func() {
-			logger.Warn("The namenode refused to open a small file in one call; such opens take two more calls", fields)
+			logger.Warn("The namenode refused getLocatedFileInfo; such opens take more calls", fields)
 		})
 	}
 	logger.Debug("One-call open refused", fields)
