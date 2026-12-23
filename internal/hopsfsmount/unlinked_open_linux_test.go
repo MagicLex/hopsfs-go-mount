@@ -15,6 +15,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -352,7 +353,42 @@ func withoutStagingCopies(t *testing.T, pageCache bool, fn func(t *testing.T, e 
 	withAndWithoutWriteBehind(t, fn)
 }
 
+// withStagingCopies runs fn with the default limits: a file up to 1 MB gets a local copy at its open.
+func withStagingCopies(t *testing.T, pageCache bool, fn func(t *testing.T, e *wbEnv)) {
+	enabled := EnablePageCache
+	EnablePageCache = pageCache
+	t.Cleanup(func() { EnablePageCache = enabled })
+	withAndWithoutWriteBehind(t, fn)
+}
+
 const inBlocks = 100 * 1024 // more than HopsFS stores in its database
+
+// Another client saves over the file while the program has it open. The program's change has no
+// file to go to: it gets an error, and the other client's file stays as it is.
+func TestAFirstWriteAfterAnotherClientsSave(t *testing.T) {
+	for _, pageCache := range []bool{false, true} {
+		for _, size := range []int{4096, inBlocks} {
+			t.Run(fmt.Sprintf("pageCache=%v size=%d", pageCache, size), func(t *testing.T) {
+				withoutStagingCopies(t, pageCache, func(t *testing.T, e *wbEnv) {
+					saved := strings.Repeat("s", size+1)
+					e.writeRemote("f", strings.Repeat("o", size))
+					f, err := os.OpenFile(e.local("f"), os.O_RDWR, 0)
+					require.NoError(t, err)
+					defer f.Close()
+					e.writeRemote("g", saved)
+					require.NoError(t, e.ext.Rename(e.remote("g"), e.remote("f")))
+					_, err = f.WriteAt([]byte(strings.Repeat("n", 4096)), 0)
+					if err == nil && pageCache { // the kernel sends it now
+						err = f.Sync()
+					}
+					assert.Error(t, err)
+					f.Close()
+					assert.True(t, saved == e.readRemote("f"), "the other client's file")
+				})
+			})
+		}
+	}
+}
 
 func TestAFirstUseAfterTheNameIsAnotherFiles(t *testing.T) {
 	for _, pageCache := range []bool{false, true} {
@@ -378,7 +414,9 @@ func TestAFirstUseHalfAMinuteAfterTheDelete(t *testing.T) {
 		require.NoError(t, os.Remove(e.local("f")))
 		e.writeLocal("f", strings.Repeat("s", inBlocks))
 		time.Sleep(30 * time.Second)
+		start := time.Now()
 		b, err := io.ReadAll(f)
+		assert.Less(t, time.Since(start), deletedReadWait+5*time.Second)
 		t.Logf("read %d bytes, first %.4q, error %v", len(b), b, err)
 		assert.Zero(t, strings.Count(string(b), "s"), "bytes of the new file")
 		assert.True(t, err != nil || len(b) == inBlocks, "a short read has an error")
@@ -451,14 +489,20 @@ func firstUse(t *testing.T, e *wbEnv, change string, write bool, size int) {
 // Each version is one letter and has its own length. Every open reads one whole version.
 func TestOpensDuringSaves(t *testing.T) {
 	for _, pageCache := range []bool{false, true} {
-		t.Run(fmt.Sprintf("pageCache=%v", pageCache), func(t *testing.T) {
-			withoutStagingCopies(t, pageCache, opensDuringSaves)
-		})
+		for _, size := range []int{4096, inBlocks} {
+			saves := func(t *testing.T, e *wbEnv) { opensDuringSaves(t, e, size) }
+			t.Run(fmt.Sprintf("pageCache=%v size=%d", pageCache, size), func(t *testing.T) {
+				withoutStagingCopies(t, pageCache, saves)
+			})
+			t.Run(fmt.Sprintf("staging copies pageCache=%v size=%d", pageCache, size), func(t *testing.T) {
+				withStagingCopies(t, pageCache, saves)
+			})
+		}
 	}
 }
 
-func opensDuringSaves(t *testing.T, e *wbEnv) {
-	size := func(v int) int { return inBlocks + v%7*1000 }
+func opensDuringSaves(t *testing.T, e *wbEnv, smallest int) {
+	size := func(v int) int { return smallest + v%7*1000 }
 	save := func(v int) {
 		e.writeLocal("f.tmp", strings.Repeat(string(rune('a'+v%7)), size(v)))
 		e.landed()
@@ -479,6 +523,9 @@ func opensDuringSaves(t *testing.T, e *wbEnv) {
 				default:
 				}
 				b, err := os.ReadFile(e.local("f"))
+				if EnablePageCache && errors.Is(err, syscall.ESTALE) {
+					continue // two saves within one open: see takeOpened
+				}
 				if !assert.NoError(t, err) || !assert.NotEmpty(t, b) {
 					return
 				}
