@@ -152,6 +152,9 @@ func (wb *WriteBehind) admit(file *FileINode) error {
 	if wb.fenced {
 		return syscall.EROFS
 	}
+	if file.unlinked.Load() {
+		return nil // no upload follows
+	}
 	p := file.AbsolutePath()
 	if wb.heldByOther(p, file, Write) {
 		return syscall.EIO
@@ -423,13 +426,15 @@ func (wb *WriteBehind) worker() {
 func (wb *WriteBehind) upload(e *wbEntry, base *Attrs) {
 	file := e.file
 	file.lockData()
+	defer file.unlockData()
 	wb.mu.Lock()
 	// renamed changes e.path under wb.mu.
 	gen, p := e.staged, e.path
+	dropped := wb.entries[p] != e // the file was deleted while this waited for it
 	wb.mu.Unlock()
-
-	wb.publishGen(e, p, base, gen, false, 0)
-	file.unlockData()
+	if !dropped {
+		wb.publishGen(e, p, base, gen, false, 0)
+	}
 }
 
 // Publishes generation gen of e and records the outcome. inline: the caller's close uploads e
@@ -759,20 +764,15 @@ func (wb *WriteBehind) Discard(file *FileINode) error {
 	return nil
 }
 
-// Drops the entry of a file unlinked through the mount. Returns whether HopsFS never had it
-// (created here, never landed), so the caller skips the HopsFS remove.
-func (wb *WriteBehind) unlinked(p string) bool {
+// Drops the entry of a file unlinked, or replaced by a rename, through the mount.
+func (wb *WriteBehind) unlinked(p string) {
 	wb.mu.Lock()
 	defer wb.mu.Unlock()
-	e, ok := wb.entries[p]
-	if !ok {
-		return false
+	if e, ok := wb.entries[p]; ok {
+		wb.uncount(e)
+		delete(wb.entries, p)
+		wb.cond.Broadcast()
 	}
-	neverLanded := e.base == nil && e.landed == 0
-	wb.uncount(e)
-	delete(wb.entries, p)
-	wb.cond.Broadcast()
-	return neverLanded
 }
 
 // Waits for p's queued or uploading generation, so an unlink or rename sees HopsFS current.
@@ -841,13 +841,13 @@ func (file *FileINode) stagedSize() (int64, error) {
 	return st.Size(), nil
 }
 
-// Drops a file HopsFS never had (created here, never landed) unless a worker is uploading it.
-// Returns whether it did.
+// Drops a file HopsFS never had (created here, never landed). Returns whether it did. Caller holds
+// the file's dataMutex, so no upload of it runs: one marked uploading waits for that lock.
 func (wb *WriteBehind) cancelNew(p string) bool {
 	wb.mu.Lock()
 	defer wb.mu.Unlock()
 	e, ok := wb.entries[p]
-	if !ok || e.base != nil || e.landed != 0 || e.state == wbUploading || e.state == wbConflict {
+	if !ok || e.base != nil || e.landed != 0 || e.state == wbConflict {
 		return false
 	}
 	wb.uncount(e)
@@ -862,7 +862,7 @@ func (wb *WriteBehind) cancelNew(p string) bool {
 func (file *FileINode) queueIfDirty() error {
 	file.lockData()
 	defer file.unlockData()
-	if !file.isDirty {
+	if !file.isDirty || file.unlinked.Load() {
 		return nil
 	}
 	size, err := file.stagedSize()

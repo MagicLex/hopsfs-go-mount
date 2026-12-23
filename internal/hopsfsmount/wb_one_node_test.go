@@ -156,9 +156,9 @@ func TestWriteBehindRefusesASecondNodeForAPendingPath(t *testing.T) {
 }
 
 // A rename onto a path whose node a writer still holds open moves the source's
-// entry onto the path: that writer's next write and its close get EIO. HopsFS
-// has replaced the file the writer had open, so its bytes have nowhere to go.
-func TestRenameOntoAPathAWriterHoldsOpenRefusesThatWriter(t *testing.T) {
+// entry onto the path: that writer's next write stays local, and its close
+// queues nothing.
+func TestRenameOntoAPathAWriterHoldsOpenUploadsNothingOfThatWriter(t *testing.T) {
 	f := newWBTrackerFixture(t)
 	dir := f.dir(f.root, "d")
 	src := f.staged(t, dir, "src")
@@ -168,6 +168,9 @@ func TestRenameOntoAPathAWriterHoldsOpenRefusesThatWriter(t *testing.T) {
 
 	// renameInt's steps once HopsFS renamed src onto dst.
 	oldPath, newPath := src.AbsolutePath(), dst.AbsolutePath()
+	dst.lockData()
+	dst.unlink(newPath)
+	dst.unlockData()
 	wb.renamed(oldPath, newPath)
 	dir.removeChildIfSame("src", src)
 	dir.removeChildInode(Rename, "dst")
@@ -176,9 +179,11 @@ func TestRenameOntoAPathAWriterHoldsOpenRefusesThatWriter(t *testing.T) {
 	dir.adoptChildInode(Rename, "dst", src)
 	require.Equal(t, newPath, dst.AbsolutePath(), "the open writer's node keeps the path")
 
-	assert.Equal(t, syscall.EIO, wb.admit(dst), "the writer's next write")
-	_, err := wb.enqueue(dst, 3)
-	assert.Equal(t, syscall.EIO, err, "the writer's close")
+	assert.NoError(t, wb.admit(dst), "the writer's next write")
+	dst.lockData()
+	dst.markDirty()
+	assert.NoError(t, dst.flushToDFS(Flush), "the writer's close")
+	dst.unlockData()
 	wb.mu.Lock()
 	e := wb.entries[newPath]
 	wb.mu.Unlock()

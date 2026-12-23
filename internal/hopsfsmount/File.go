@@ -11,6 +11,7 @@ import (
 	"os"
 	"path"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -56,6 +57,11 @@ type FileINode struct {
 	loadedBase       *Attrs        // write-behind: HopsFS status the staged content was loaded from; set while loading (no writer yet), then under dataMutex
 	trackedNode
 
+	// The file's name was deleted, or given to another file by a rename, through this mount. What
+	// a handle still open writes stays local: the path may be another file's, so nothing uses it
+	// for this one any more. Set once HopsFS has made the change, with write-behind under dataMutex.
+	unlinked atomic.Bool
+
 	readAccessCheckedPath string    // path the last passed checkReadAccess was for (protected by fileMutex)
 	readAccessCheckedAt   time.Time // when it passed (protected by fileMutex)
 }
@@ -76,10 +82,8 @@ func (file *FileINode) AbsolutePath() string {
 // Responds to the FUSE file attribute request
 // Lock order: fileMutex (2) → fileHandleMutex (1)
 func (file *FileINode) Attr(ctx context.Context, a *fuse.Attr) error {
-	if wb := file.FileSystem.WB; wb != nil {
-		if err := wb.takeError(file.AbsolutePath()); err != nil {
-			return err
-		}
+	if err := file.takeUploadError(); err != nil {
+		return err
 	}
 	file.lockFile()
 	defer file.unlockFile()
@@ -105,7 +109,7 @@ func (file *FileINode) Attr(ctx context.Context, a *fuse.Attr) error {
 	file.unlockFileHandles()
 
 	// No local proxy - use cache or fetch from backend
-	if file.FileSystem.Clock.Now().After(file.attrs().Expires) {
+	if !file.unlinked.Load() && file.FileSystem.Clock.Now().After(file.attrs().Expires) {
 		err := refreshAttrsFromParent(&file.attrCache, file, GetattrFile)
 		if err != nil {
 			if err == syscall.ENOENT {
@@ -134,11 +138,18 @@ func (file *FileINode) Open(ctx context.Context, req *fuse.OpenRequest, resp *fu
 		if !req.Flags.IsReadOnly() && wb.isFenced() {
 			return nil, syscall.EROFS
 		}
-		if err := wb.takeError(file.AbsolutePath()); err != nil {
+		if err := file.takeUploadError(); err != nil {
 			return nil, err
 		}
 	}
 	handle, err := file.NewFileHandle(true, req.Flags)
+	if file.unlinked.Load() && !file.heldBeside(handle) {
+		// Deleted between the kernel's lookup and this open: ESTALE has it look the name up again.
+		if handle != nil {
+			file.RemoveHandle(handle)
+		}
+		return nil, syscall.ESTALE
+	}
 	if err != nil {
 		logger.Error("Opening file failed", logger.Fields{Operation: Open, Path: file.AbsolutePath(), Flags: req.Flags, FileSize: file.attrs().Size, Error: err})
 		return nil, err
@@ -153,6 +164,26 @@ func (file *FileINode) Open(ctx context.Context, req *fuse.OpenRequest, resp *fu
 
 	// Note: handle is already added to activeHandles inside NewFileHandle
 	return handle, nil
+}
+
+// heldBeside reports whether a handle other than handle holds the file.
+func (file *FileINode) heldBeside(handle *FileHandle) bool {
+	file.lockFileHandles()
+	defer file.unlockFileHandles()
+	for _, h := range file.activeHandles {
+		if h != handle {
+			return true
+		}
+	}
+	return false
+}
+
+// takeUploadError is the error of the file's failed upload, once.
+func (file *FileINode) takeUploadError() error {
+	if wb := file.FileSystem.WB; wb != nil && !file.unlinked.Load() {
+		return wb.takeError(file.AbsolutePath())
+	}
+	return nil
 }
 
 // Unregisters an opened file handle
@@ -189,7 +220,7 @@ func (file *FileINode) closeStaging() {
 	if file.fileProxy != nil { // if not already closed
 		cached := false
 		// If caching is enabled and this is a LocalRWFileProxy, add to cache
-		if lrwfp, ok := file.fileProxy.(*LocalRWFileProxy); ok && StagingCache != nil {
+		if lrwfp, ok := file.fileProxy.(*LocalRWFileProxy); ok && StagingCache != nil && !file.unlinked.Load() {
 			stat, statErr := lrwfp.localFile.Stat()
 			localPath := lrwfp.localFile.Name()
 			if statErr == nil && localPath != "" {
@@ -212,7 +243,7 @@ func (file *FileINode) closeStaging() {
 }
 
 // closeDroppedStaging closes the staged copy of a file whose write-behind entry was dropped
-// (unlinked before it landed) once no handle holds it. Not closeStaging: the staging cache would
+// (unlinked, or replaced by a rename) once no handle holds it. Not closeStaging: the staging cache would
 // keep bytes of a path that no longer exists.
 // Lock order: fileHandleMutex (1) alone
 func (file *FileINode) closeDroppedStaging() {
@@ -227,6 +258,51 @@ func (file *FileINode) closeDroppedStaging() {
 	file.fileProxy = nil
 }
 
+// lockForUnlink takes dataMutex for a delete of the file, or a rename over it: held until the file
+// is marked, no write, close or upload of it runs in between. An upload already running ends
+// first. With write-behind it is EBUSY past WriteBehindWait. Without, the change goes on after
+// syncUnlinkWait, since the folder's lookups wait too, and the close that still uploads finds the
+// mark before its next attempt. The caller runs unlock.
+func (file *FileINode) lockForUnlink() (unlock func(), err error) {
+	wait := syncUnlinkWait
+	if file.FileSystem.WB != nil {
+		wait = WriteBehindWait
+	}
+	if lockBy(&file.dataMutex, time.Now().Add(wait)) {
+		file.closePendingWriter()
+		return file.unlockData, nil
+	}
+	if file.FileSystem.WB != nil {
+		return nil, syscall.EBUSY
+	}
+	return func() {}, nil
+}
+
+const syncUnlinkWait = 5 * time.Second
+
+// closePendingWriter ends the writer a new file keeps from its create. HopsFS completes a file by
+// path, so this runs while the path is the file's: later it would end the file made there since.
+// Caller holds dataMutex.
+func (file *FileINode) closePendingWriter() {
+	if w := file.pendingDFSWriter; w != nil {
+		file.pendingDFSWriter = nil
+		if err := w.Close(); err != nil {
+			logger.Warn("Failed to close the DFS writer of a file about to be deleted", file.logInfo(logger.Fields{Operation: Close, Error: err}))
+		}
+	}
+}
+
+// unlink records that p, the file's path, is no longer its name: its pending upload is dropped,
+// and a handle still open reads and writes the staged copy until its close.
+// With write-behind, caller holds dataMutex.
+func (file *FileINode) unlink(p string) {
+	file.unlinked.Store(true)
+	if wb := file.FileSystem.WB; wb != nil {
+		wb.unlinked(p)
+		file.closeDroppedStaging()
+	}
+}
+
 // Marks file as dirty (has unflushed writes)
 // Must be called with dataMutex held
 func (file *FileINode) markDirty() {
@@ -236,6 +312,10 @@ func (file *FileINode) markDirty() {
 // Flushes file to DFS if dirty
 // Lock order: dataMutex (3) held by caller → fileHandleMutex (1) via flushAttempt
 func (file *FileINode) flushToDFS(operation string) error {
+	if file.unlinked.Load() {
+		file.isDirty = false
+		return nil
+	}
 	if wb := file.FileSystem.WB; wb != nil {
 		if !file.isDirty {
 			return nil
@@ -270,6 +350,10 @@ func (file *FileINode) flushToDFS(operation string) error {
 
 	op := file.FileSystem.RetryPolicy.StartOperation()
 	for {
+		if file.unlinked.Load() { // since the attempt before
+			file.isDirty = false
+			return nil
+		}
 		logger.Debug("Flush Attempt", file.logInfo(logger.Fields{Operation: operation}))
 		err := file.flushAttempt(operation)
 		logger.Debug("Flush Attempt completed", file.logInfo(logger.Fields{Operation: operation}))
@@ -426,6 +510,10 @@ func (file *FileINode) fsyncWriteBehind() error {
 	wb := file.FileSystem.WB
 	path := file.AbsolutePath()
 	file.lockData()
+	if file.unlinked.Load() {
+		file.unlockData()
+		return nil
+	}
 	var gen uint64
 	if file.isDirty {
 		size, err := file.stagedSize()
@@ -460,6 +548,10 @@ func (file *FileINode) InvalidateMetadataCache() {
 // Lock order: fileHandleMutex (1) alone for size change, fileMutex (2) alone for other attrs
 func (file *FileINode) Setattr(ctx context.Context, req *fuse.SetattrRequest, resp *fuse.SetattrResponse) error {
 	logger.Debug("Setattr request received: ", logger.Fields{Operation: Setattr})
+
+	if file.unlinked.Load() && !req.Valid.Size() {
+		return file.setattrUnlinked(req)
+	}
 
 	if wb := file.FileSystem.WB; wb != nil {
 		if req.Valid.Size() && wb.isFenced() {
@@ -536,6 +628,19 @@ func (file *FileINode) Setattr(ctx context.Context, req *fuse.SetattrRequest, re
 	return nil
 }
 
+// setattrUnlinked changes the mode and times of a deleted file that a handle still holds: here only.
+func (file *FileINode) setattrUnlinked(req *fuse.SetattrRequest) error {
+	file.updateAttrs(func(attrs *Attrs) {
+		if req.Valid.Mode() {
+			attrs.Mode = req.Mode
+		}
+		if req.Valid.Mtime() {
+			attrs.Mtime = req.Mtime
+		}
+	})
+	return nil
+}
+
 // truncateWithoutHandle changes the file's size for a request that names no open handle. The
 // open handles may all be gone, closed with their RELEASE still to come, or read only, so the
 // change goes through a handle of the mount's own, which also keeps the staged copy open. It is
@@ -545,15 +650,19 @@ func (file *FileINode) Setattr(ctx context.Context, req *fuse.SetattrRequest, re
 // wait for it.
 // Lock order: fileMutex (2) alone, then dataMutex (3) → fileHandleMutex (1)
 func (file *FileINode) truncateWithoutHandle(ctx context.Context, size int64) error {
-	if wb := file.FileSystem.WB; wb != nil {
-		if err := wb.takeError(file.AbsolutePath()); err != nil {
-			return err
-		}
+	if err := file.takeUploadError(); err != nil {
+		return err
 	}
 
 	file.lockFile()
 	own, err := file.NewFileHandle(true, fuse.OpenReadOnly)
 	file.unlockFile()
+	if file.unlinked.Load() && !file.heldBeside(own) {
+		if own != nil {
+			file.RemoveHandle(own)
+		}
+		return syscall.ESTALE // as in Open
+	}
 	if err != nil {
 		return err
 	}
@@ -606,7 +715,7 @@ func (file *FileINode) Unregister() {
 // current path: a lookup must then find this node, not HopsFS.
 func (file *FileINode) hasPendingUpload() bool {
 	wb := file.FileSystem.WB
-	return wb != nil && wb.pending(file.AbsolutePath())
+	return wb != nil && !file.unlinked.Load() && wb.pending(file.AbsolutePath())
 }
 
 // Lock order: fileHandleMutex (1) alone
@@ -819,8 +928,9 @@ func (file *FileINode) NewFileHandle(existsInDFS bool, flags fuse.OpenFlags) (*F
 // StagingFileCache.GetOrLoad when the cache holds the file (HOPSFS-432). A denial is EPERM.
 // Caller holds fileMutex.
 func (file *FileINode) checkReadAccess(absPath string) error {
-	if wb := file.FileSystem.WB; wb != nil && wb.localOnly(absPath) {
-		// HopsFS has no such path until the first upload, and this mount's user created it.
+	if wb := file.FileSystem.WB; file.unlinked.Load() || wb != nil && wb.localOnly(absPath) {
+		// HopsFS has no such path: until the first upload, and this mount's user created it, or
+		// since the delete, and a handle that passed the check holds the file.
 		return nil
 	}
 	now := file.FileSystem.Clock.Now()
@@ -860,6 +970,12 @@ func (file *FileINode) upgradeHandleForWriting(me *FileHandle, operation string)
 
 		// No need to lock other handles - they're all blocked by the same dataMutex
 		// that the caller (Write/Truncate) already holds
+
+		if file.unlinked.Load() {
+			// The staging copy would be loaded from the path.
+			logger.Warn("Write to a deleted file that has no staging copy", file.logInfo(logger.Fields{Operation: operation}))
+			return syscall.EIO
+		}
 
 		remoteROFileProxy, _ := file.fileProxy.(*RemoteROFileProxy)
 		if err := file.checkDiskSpace(); err != nil {

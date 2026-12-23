@@ -114,10 +114,8 @@ func (fh *FileHandle) Read(ctx context.Context, req *fuse.ReadRequest, resp *fus
 // Responds to FUSE Write request
 // Lock order: dataMutex (3) → fileHandleMutex (1) via upgradeHandleForWriting
 func (fh *FileHandle) Write(ctx context.Context, req *fuse.WriteRequest, resp *fuse.WriteResponse) error {
-	if wb := fh.File.FileSystem.WB; wb != nil {
-		if err := wb.takeError(fh.File.AbsolutePath()); err != nil {
-			return err
-		}
+	if err := fh.File.takeUploadError(); err != nil {
+		return err
 	}
 	fh.File.lockData()
 	defer fh.File.unlockData()
