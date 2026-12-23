@@ -128,6 +128,7 @@ func (fh *FileHandle) Write(ctx context.Context, req *fuse.WriteRequest, resp *f
 	resp.Size = nw
 	fh.totalBytesWritten += int64(nw)
 	if err != nil {
+		fh.File.loadedBase = nil // part of the data may be in the copy
 		logger.Error("Failed to write to staging file", fh.logInfo(logger.Fields{Operation: Write, Error: err}))
 		return err
 	}
@@ -190,7 +191,10 @@ func (fh *FileHandle) Release(_ context.Context, _ *fuse.ReleaseRequest) error {
 
 	//close the file handle if it is the last handle
 	fh.File.InvalidateMetadataCache()
-	fh.File.RemoveHandle(fh)
+	if fh.File.RemoveHandle(fh) {
+		// Changes that HopsFS refused went with the copy. Left set, the mark has the close of a later reader upload its own copy.
+		fh.File.isDirty = false
+	}
 
 	if w := fh.File.pendingDFSWriter; w != nil && fh.File.countActiveHandles() == 0 {
 		fh.File.pendingDFSWriter = nil

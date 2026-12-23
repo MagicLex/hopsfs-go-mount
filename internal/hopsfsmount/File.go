@@ -175,10 +175,10 @@ func (file *FileINode) heldBeside(handle *FileHandle) bool {
 	return false
 }
 
-// Unregisters an opened file handle
+// Unregisters an opened file handle, and reports whether it was the last one, whose close drops the staging copy
 // Lock order: fileHandleMutex (1) alone
 // Called from Release which holds dataMutex (3), so order is: dataMutex (3) → fileHandleMutex (1)
-func (file *FileINode) RemoveHandle(handle *FileHandle) {
+func (file *FileINode) RemoveHandle(handle *FileHandle) bool {
 	file.lockFileHandles()
 	defer file.unlockFileHandles()
 
@@ -192,9 +192,10 @@ func (file *FileINode) RemoveHandle(handle *FileHandle) {
 	//close the staging file if it is the last handle
 	if len(file.activeHandles) == 0 {
 		file.closeStaging()
-	} else {
-		logger.Trace("Staging file is not closed.", file.logInfo(logger.Fields{Operation: Close}))
+		return true
 	}
+	logger.Trace("Staging file is not closed.", file.logInfo(logger.Fields{Operation: Close}))
+	return false
 }
 
 // close staging file

@@ -194,6 +194,17 @@ func TestBytesThatHopsFSRefusedAreNotReadAgain(t *testing.T) {
 		require.Error(t, f.Close())
 		require.Equal(t, "old!", e.readRemote("f"))
 		assert.Eventually(t, func() bool { return e.readOnly("f") == "old!" }, 5*time.Second, 50*time.Millisecond)
+
+		// A program that only reads has nothing to upload at its close, whatever was refused before it.
+		require.NoError(t, e.ext.Chmod(e.dir, 0755))
+		r, err := os.Open(e.local("f"))
+		require.NoError(t, err)
+		defer r.Close()
+		_, err = io.Copy(io.Discard, r)
+		require.NoError(t, err)
+		e.saveRemote("f", "saved by another client")
+		require.NoError(t, r.Close())
+		assert.Equal(t, "saved by another client", e.readRemote("f"))
 	})
 }
 
