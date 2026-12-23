@@ -84,12 +84,12 @@ func (dir *DirINode) hasVisibleChild() bool {
 // removeLeftovers deletes the upload temps of mounts that are gone from the directory dir, when it
 // holds nothing else. It returns whether the directory may be deleted now.
 func (wb *WriteBehind) removeLeftovers(dir string) bool {
+	if wb.pendingUnder(dir) {
+		return false // the user's own file, open or not landed
+	}
 	keep := func(why string, name string) bool {
 		logger.Warn("A folder keeps its hidden upload files: "+why, logger.Fields{Operation: Remove, Path: path.Join(dir, name)})
 		return false
-	}
-	if wb.pendingUnder(dir) {
-		return keep("this mount has a file there that has not landed", "")
 	}
 	entries, err := wb.fs.getDFSConnector().ReadDir(dir)
 	if err != nil {
