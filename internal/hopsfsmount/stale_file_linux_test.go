@@ -142,6 +142,61 @@ func TestAWriteAfterTheAppendFlagIsTakenOff(t *testing.T) {
 	})
 }
 
+// A program holds a file open while another client saves it at the same size, and the folder is listed.
+// The copy the program read is the old version, so no later open may take it for the new one.
+func TestAListingDoesNotMakeAnOldCopyTheNewVersion(t *testing.T) {
+	for _, listing := range []string{"none", "ls", "ls -l"} {
+		t.Run(listing, func(t *testing.T) {
+			withPageCache(t, func(t *testing.T, e *openEnv) {
+				theirs := strings.Repeat("s", 4096)
+				e.saveRemote("f", strings.Repeat("o", 4096))
+				f, err := os.Open(e.local("f"))
+				require.NoError(t, err)
+				defer f.Close()
+				_, err = io.Copy(io.Discard, f)
+				require.NoError(t, err)
+				e.saveRemote("f", theirs)
+				if listing != "none" {
+					_, err = os.ReadDir(e.mnt)
+					require.NoError(t, err)
+				}
+				if listing == "ls -l" {
+					_, err = os.Stat(e.local("f"))
+					require.NoError(t, err)
+				}
+				require.NoError(t, f.Close())
+				require.Eventually(t, func() bool { return StagingCache.Contains(e.remote("f")) }, 5*time.Second, 5*time.Millisecond)
+
+				assert.Equal(t, theirs, e.readOnly("f"))
+				a, err := os.OpenFile(e.local("f"), os.O_APPEND|os.O_WRONLY, 0)
+				require.NoError(t, err)
+				_, err = a.WriteString("ROW")
+				require.NoError(t, err)
+				require.NoError(t, a.Close())
+				assert.Equal(t, theirs+"ROW", e.readRemote("f"))
+			})
+		})
+	}
+}
+
+// HopsFS refuses the upload of a changed file and keeps the old one: a later open reads what HopsFS has.
+func TestBytesThatHopsFSRefusedAreNotReadAgain(t *testing.T) {
+	withPageCache(t, func(t *testing.T, e *openEnv) {
+		e.saveRemote("f", "old!")
+		f, err := os.OpenFile(e.local("f"), os.O_RDWR, 0)
+		require.NoError(t, err)
+		defer f.Close()
+		require.NoError(t, e.ext.Chmod(e.remote("f"), 0444))
+		require.NoError(t, e.ext.Chmod(e.dir, 0555))
+		defer e.ext.Chmod(e.dir, 0755)
+		_, err = f.WriteString("NEW!")
+		require.NoError(t, err)
+		require.Error(t, f.Close())
+		require.Equal(t, "old!", e.readRemote("f"))
+		assert.Eventually(t, func() bool { return e.readOnly("f") == "old!" }, 5*time.Second, 50*time.Millisecond)
+	})
+}
+
 // A program that saves a state file twice within a second reads the second version, though both have
 // one size, one path and one mtime in whole seconds.
 func TestAFolderSwappedWithinASecondIsReadAnew(t *testing.T) {

@@ -56,6 +56,7 @@ type FileINode struct {
 	setMtime         *time.Time    // time a program set on a file with unflushed writes, stored after the upload (protected by dataMutex)
 	toldSize         atomic.Uint64 // the size the kernel was told last
 	pendingDFSWriter HdfsWriter    // Writer from initial create, reused on first flush to avoid redundant Remove+Recreate
+	loadedBase       *Attrs        // HopsFS status the staged content was loaded from, or landed as; set while loading (no writer yet), then under dataMutex
 	trackedNode
 
 	// The file's name was deleted, or given to another file by a rename, through this mount. What
@@ -203,13 +204,13 @@ func (file *FileINode) RemoveHandle(handle *FileHandle) {
 func (file *FileINode) closeStaging() {
 	if file.fileProxy != nil { // if not already closed
 		cached := false
-		// If caching is enabled and this is a LocalRWFileProxy, add to cache
-		if lrwfp, ok := file.fileProxy.(*LocalRWFileProxy); ok && StagingCache != nil && !file.unlinked.Load() {
+		// If caching is enabled and this is a LocalRWFileProxy, add to cache, as the version that the copy
+		// is of. The node may have a later one by now: a listing gives it what another client saved.
+		if lrwfp, ok := file.fileProxy.(*LocalRWFileProxy); ok && StagingCache != nil && !file.unlinked.Load() && !file.isDirty && file.loadedBase != nil {
 			stat, statErr := lrwfp.localFile.Stat()
 			localPath := lrwfp.localFile.Name()
 			if statErr == nil && localPath != "" {
-				attrs := file.attrs()
-				StagingCache.Put(file.AbsolutePath(), lrwfp.localFile, stat.Size(), attrs.Mtime, attrs.FileID)
+				StagingCache.Put(file.AbsolutePath(), lrwfp.localFile, stat.Size(), file.loadedBase.Mtime, file.loadedBase.FileID)
 				cached = true
 			}
 		}
@@ -438,6 +439,7 @@ func (file *FileINode) flushAttempt(operation string) error {
 
 	// Stat the file to get the server-assigned mtime after upload
 	// This is needed for cache validation on subsequent reads
+	file.loadedBase = nil
 	if StagingCache != nil {
 		upstreamInfo, err := file.FileSystem.getDFSConnector().Stat(file.AbsolutePath())
 		if err != nil {
@@ -448,6 +450,7 @@ func (file *FileINode) flushAttempt(operation string) error {
 				attrs.Size = upstreamInfo.Size
 				attrs.FileID = upstreamInfo.FileID
 			})
+			file.loadedBase = &upstreamInfo
 		}
 	}
 
@@ -623,6 +626,7 @@ func (file *FileINode) createStagingFile(operation string, existsInDFS bool) (*o
 		if StagingCache != nil {
 			if localFile, ok := StagingCache.Get(absPath, int64(upstreamInfo.Size), upstreamInfo.Mtime, upstreamInfo.FileID); ok {
 				logger.Debug("Using cached staging file", file.logInfo(logger.Fields{Operation: operation}))
+				file.loadedBase = &upstreamInfo
 				return localFile, nil
 			}
 		}
@@ -640,6 +644,7 @@ func (file *FileINode) newStagingFile(operation string, download bool) (*os.File
 	}
 	// Unlink the file immediately - the handle remains valid but the file is not visible on disk.
 	os.Remove(stagingFile.Name())
+	file.loadedBase = nil
 
 	if download {
 		if err := file.downloadToStaging(stagingFile, operation); err != nil {
@@ -666,6 +671,12 @@ func (file *FileINode) downloadToStaging(stagingFile *os.File, operation string)
 		return err
 	}
 	defer reader.Close()
+
+	// Taken before the bytes: a save in between makes the copy newer than its version, and it is loaded again.
+	if r, ok := reader.(interface{ Status() Attrs }); ok {
+		status := r.Status()
+		file.loadedBase = &status
+	}
 
 	nc, err := io.Copy(stagingFile, reader)
 	if err != nil {
@@ -745,9 +756,14 @@ func (file *FileINode) NewFileHandle(existsInDFS bool, flags fuse.OpenFlags) (*F
 					return nil, err
 				}
 				fh.File.fileProxy = &RemoteROFileProxy{hdfsReader: reader, file: file}
-				if r, ok := reader.(interface{ Status() Attrs }); ok {
-					a := r.Status()
-					file.updateAttrs(func(attrs *Attrs) { attrs.Size, attrs.Mtime, attrs.FileID = a.Size, a.Mtime, a.FileID })
+				if EnablePageCache {
+					// Open tells the kernel the size, where the page cache cuts reads at it. The client finds the
+					// blocks at the first read, so a status read now fits them better than the reader's own.
+					if a, err := file.FileSystem.getDFSConnector().Stat(absPath); err != nil {
+						logger.Warn("Failed to read a file's size at its open", fh.logInfo(logger.Fields{Operation: operation, Error: err}))
+					} else {
+						file.updateAttrs(func(attrs *Attrs) { attrs.Size, attrs.Mtime, attrs.FileID = a.Size, a.Mtime, a.FileID })
+					}
 				}
 				logger.Info("Opened file, RO handle", fh.logInfo(logger.Fields{Operation: operation, Flags: fh.fileFlags}))
 			}

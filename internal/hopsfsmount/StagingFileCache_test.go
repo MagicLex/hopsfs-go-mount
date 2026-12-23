@@ -490,7 +490,9 @@ func TestStagingFileCacheMaxFileSizeLimit(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Failed to stat %s: %v", localPath, err)
 			}
-			cachedFile, cacheHit := StagingCache.Get(hdfsPath, info.Size(), info.ModTime(), 1)
+			upstream, err := hdfsAccessor.Stat(hdfsPath)
+			assert.NoError(t, err)
+			cachedFile, cacheHit := StagingCache.Get(hdfsPath, info.Size(), info.ModTime(), upstream.FileID)
 			if cachedFile != nil {
 				_ = cachedFile.Close()
 			}

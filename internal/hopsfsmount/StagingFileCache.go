@@ -570,7 +570,7 @@ func (c *StagingFileCache) GetOrLoad(file *FileINode, operation string, checkRea
 			return nil, nil
 		}
 
-		// Update the file's attributes with upstream metadata so closeStaging can use correct mtime for caching
+		// Update the file's attributes with upstream metadata
 		file.updateAttrs(func(attrs *Attrs) {
 			attrs.Size = upstreamInfo.Size
 			attrs.Mtime = upstreamInfo.Mtime
@@ -583,6 +583,7 @@ func (c *StagingFileCache) GetOrLoad(file *FileINode, operation string, checkRea
 			}
 		}
 		if cachedFile, ok := c.Get(absPath, int64(upstreamInfo.Size), upstreamInfo.Mtime, upstreamInfo.FileID); ok {
+			file.loadedBase = &upstreamInfo
 			return cachedFile, nil
 		}
 	} else {
