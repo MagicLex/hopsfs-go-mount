@@ -27,17 +27,19 @@ var (
 )
 
 // A living mount has a few calls between the close of a temp and its rename, each with minutes of
-// retries. This makes a wrong delete rare, and an upload whose temp is gone writes it again (publish).
+// retries, so this makes a wrong delete rare and not impossible. The upload then finds its folder gone
+// too, as when another client deletes the folder before the upload began. It fails, and drains name it.
 const wbLeftoverAge = 15 * time.Minute
 
 var wbMaxOtherLeftovers = 64 // temps of other mounts checked for one delete
 
 // wbTempTag returns the tag in the name of an upload temp, or "" for any other name.
 func wbTempTag(name string) string {
-	if m := wbTemp.FindStringSubmatch(name); m != nil {
-		return m[1]
+	m := wbTemp.FindStringSubmatch(name)
+	if m == nil || !strings.HasPrefix(name, ".hopsfs-") && !strings.ContainsAny(m[1], "abcdef") {
+		return "" // .env.hopsfs-202612231200 is a user's backup with a time
 	}
-	return ""
+	return m[1]
 }
 
 // An upload temp of any mount: listings hide it.
@@ -46,9 +48,49 @@ func isWBTemp(a Attrs) bool {
 		strings.HasPrefix(a.Name, ".hopsfs-") && len(a.Name) == len(wbTempName("")) && strings.HasSuffix(a.Name, "-"+WriteBehindTempTag))
 }
 
+// hasVisibleChild tells from what the mount knows that the directory holds something other than upload
+// temps, without a listing: git asks to delete a folder after each file that it deletes there. A child
+// whose attributes have expired may be gone, so HopsFS is asked for one of those. dir may be nil.
+func (dir *DirINode) hasVisibleChild() bool {
+	if dir == nil {
+		return false
+	}
+	now, older := dir.FileSystem.Clock.Now(), ""
+	dir.lockChildrenMutex()
+	for name, node := range dir.children {
+		var a Attrs
+		switch n := node.(type) {
+		case *FileINode:
+			a = n.attrs()
+		case *DirINode:
+			a = n.attrs()
+		}
+		if nodeIsDead(node) || wbTempTag(name) != "" {
+			continue
+		}
+		if older = name; a.Expires.After(now) {
+			dir.unlockChildrenMutex()
+			return true
+		}
+	}
+	dir.unlockChildrenMutex()
+	if older == "" {
+		return false
+	}
+	_, err := dir.FileSystem.getDFSConnector().Stat(dir.AbsolutePathForChild(older))
+	return err == nil
+}
+
 // removeLeftovers deletes the upload temps of mounts that are gone from the directory dir, when it
 // holds nothing else. It returns whether the directory may be deleted now.
 func (wb *WriteBehind) removeLeftovers(dir string) bool {
+	keep := func(why string, name string) bool {
+		logger.Warn("A folder keeps its hidden upload files: "+why, logger.Fields{Operation: Remove, Path: path.Join(dir, name)})
+		return false
+	}
+	if wb.pendingUnder(dir) {
+		return keep("this mount has a file there that has not landed", "")
+	}
 	entries, err := wb.fs.getDFSConnector().ReadDir(dir)
 	if err != nil {
 		return false
@@ -62,13 +104,6 @@ func (wb *WriteBehind) removeLeftovers(dir string) bool {
 		if tag != wb.ownTag {
 			others = append(others, a)
 		}
-	}
-	keep := func(why string, name string) bool {
-		logger.Warn("A folder keeps its hidden upload files: "+why, logger.Fields{Operation: Remove, Path: path.Join(dir, name)})
-		return false
-	}
-	if len(others) < len(entries) && wb.pendingUnder(dir) {
-		return keep("this mount has an upload there", "")
 	}
 	if len(others) > wbMaxOtherLeftovers {
 		return keep(fmt.Sprintf("%d are of other mounts, and at most %d are checked", len(others), wbMaxOtherLeftovers), "")

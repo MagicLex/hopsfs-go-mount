@@ -80,11 +80,12 @@ func TestAFolderWithAnUploadOfThisMountStays(t *testing.T) {
 		e.writeLocal("d/f.txt", "kept")
 		waitFor(t, reached)
 		assert.Error(t, os.Remove(e.local("d")))
+		assert.False(t, e.fs.WB.removeLeftovers(e.remote("d")), "without the wait for uploads before it")
 		release()
 		assert.Empty(t, e.drain())
 		assert.Equal(t, "kept", e.readRemote("d/f.txt"))
 
-		// A failed upload keeps its bytes here, so the own files below its folder stay too.
+		// A failed upload keeps its bytes here, so its folder stays, whoever left a hidden file there.
 		hook := func(stage, p string) {
 			if stage == "before-publish" && p == e.remote("d2/f.txt") {
 				e.ext.Remove(path.Join(path.Dir(p), wbTempName(path.Base(p))))
@@ -94,10 +95,14 @@ func TestAFolderWithAnUploadOfThisMountStays(t *testing.T) {
 		require.NoError(t, os.Mkdir(e.local("d2"), 0755))
 		e.writeLocal("d2/f.txt", "failed")
 		require.Len(t, e.drain(), 1)
-		leftover := "d2/.hopsfs-" + someHash + "-" + ownTag
-		e.writeExternal(leftover, "x")
-		e.refusesDelete("d2")
-		assert.False(t, e.gone(leftover))
+		for _, tag := range []string{ownTag, otherTag} {
+			leftover := "d2/.hopsfs-" + someHash + "-" + tag
+			e.writeExternal(leftover, "x")
+			e.closedFor(leftover, 2*wbLeftoverAge)
+			e.refusesDelete("d2")
+			assert.False(t, e.gone(leftover), tag)
+			require.NoError(t, e.ext.Remove(e.remote(leftover)))
+		}
 	})
 }
 
@@ -138,7 +143,7 @@ func TestTheAgeOfALeftoverIsByTheClockOfHopsFS(t *testing.T) {
 
 func TestAUsersOwnFileIsNoLeftover(t *testing.T) {
 	withOwnTag(t, func(e *wbEnv) {
-		for i, name := range []string{".hopsfs-notes", ".env.hopsfs-backup", ".hopsfs-" + someHash + "-" + ownTag + "/", ".x.hopsfs-" + ownTag + ".bak"} {
+		for i, name := range []string{".hopsfs-notes", ".env.hopsfs-backup", ".hopsfs-" + someHash + "-" + ownTag + "/", ".x.hopsfs-" + ownTag + ".bak", ".env.hopsfs-202612231200"} {
 			dir := fmt.Sprint("d", i)
 			require.NoError(t, e.ext.Mkdir(e.remote(dir), 0755))
 			file := dir + "/" + strings.TrimSuffix(name, "/")
@@ -283,5 +288,153 @@ func TestTheBoundOnLeftoversCountsOtherMountsOnly(t *testing.T) {
 		infos, err := e.ext.ReadDir(e.remote("other"))
 		require.NoError(t, err)
 		assert.Len(t, infos, 3, "nothing is deleted")
+	})
+}
+
+// The hidden file and its folder go before the rename: the bytes stay here, and the drain names the file.
+func TestAnUploadWhoseFolderIsGoneFailsAndIsNamed(t *testing.T) {
+	withOwnTag(t, func(e *wbEnv) {
+		require.NoError(t, os.Mkdir(e.local("d"), 0755))
+		e.atPublish("d/f.txt", 1, func(temp, p string) {
+			assert.NoError(t, e.ext.Remove(temp))
+			assert.NoError(t, e.ext.Remove(path.Dir(p)))
+		})
+		e.writeLocal("d/f.txt", "ours")
+		out := e.drain()
+		require.Len(t, out, 1)
+		assert.Equal(t, e.remote("d/f.txt"), out[0].Path)
+	})
+}
+
+// movedConnector runs beforeMove before a rename of from, and around the create of a file below it.
+type movedConnector struct {
+	HdfsAccessor
+	from                      string
+	beforeMove                func()
+	beforeCreate, afterCreate func()
+}
+
+func (m movedConnector) Rename2(oldPath, newPath string, options hdfs.RenameOptions) error {
+	if oldPath == m.from {
+		m.beforeMove()
+	}
+	return m.HdfsAccessor.Rename2(oldPath, newPath, options)
+}
+
+func (m movedConnector) CreateFileWithGroup(p string, mode os.FileMode, overwrite bool, group string) (HdfsWriter, error) {
+	if path.Dir(p) != m.from {
+		return m.HdfsAccessor.CreateFileWithGroup(p, mode, overwrite, group)
+	}
+	m.beforeCreate()
+	w, err := m.HdfsAccessor.CreateFileWithGroup(p, mode, overwrite, group)
+	m.afterCreate()
+	return w, err
+}
+
+// A program closes D/f.txt after "mv D E" has passed its wait for uploads, and "mkdir D" follows. The
+// upload is held until both are done, at each point where they can meet it.
+func TestAnUploadFollowsItsFolderToItsNewName(t *testing.T) {
+	for _, at := range []string{"before the hidden file is made", "while it is open", "once it is complete"} {
+		t.Run(at, func(t *testing.T) {
+			withOwnTag(t, func(e *wbEnv) {
+				require.NoError(t, os.Mkdir(e.local("D"), 0755))
+				f, err := os.Create(e.local("D/f.txt"))
+				require.NoError(t, err)
+				_, err = f.WriteString("kept")
+				require.NoError(t, err)
+
+				uploading, moved := make(chan struct{}), make(chan struct{})
+				var met atomic.Bool
+				meet := func(here string) func() {
+					return func() {
+						if here == at && met.CompareAndSwap(false, true) {
+							close(uploading)
+							<-moved
+						}
+					}
+				}
+				hook := func(stage, p string) {
+					if stage == "before-publish" && p == e.remote("D/f.txt") {
+						meet("once it is complete")()
+					}
+				}
+				wbStageHook.Store(&hook)
+				e.fs.hdfsAccessorsLock.Lock()
+				real := []HdfsAccessor{e.fs.HdfsAccessors[0], newTestConnector(t), newTestConnector(t)}
+				e.fs.HdfsAccessors = nil
+				for _, acc := range real {
+					e.fs.HdfsAccessors = append(e.fs.HdfsAccessors, movedConnector{acc, e.remote("D"), func() {
+						assert.NoError(t, f.Close())
+						<-uploading
+					}, meet("before the hidden file is made"), meet("while it is open")})
+				}
+				e.fs.hdfsAccessorsLock.Unlock()
+
+				require.NoError(t, os.Rename(e.local("D"), e.local("E")))
+				require.NoError(t, os.Mkdir(e.local("D"), 0755))
+				close(moved)
+				assert.Empty(t, e.drain())
+				assert.Equal(t, "kept", e.readRemote("E/f.txt"))
+				for dir, want := range map[string]int{"D": 0, "E": 1} {
+					infos, err := e.ext.ReadDir(e.remote(dir))
+					require.NoError(t, err)
+					assert.Len(t, infos, want, dir)
+				}
+			})
+		})
+	}
+}
+
+// lostAnswer makes the first rename of a hidden file and loses the namenode's answer.
+type lostAnswer struct {
+	HdfsAccessor
+	lost *atomic.Int32
+}
+
+func (l lostAnswer) Rename2(oldPath, newPath string, options hdfs.RenameOptions) error {
+	err := l.HdfsAccessor.Rename2(oldPath, newPath, options)
+	if err == nil && wbTempTag(path.Base(oldPath)) != "" && l.lost.Add(1) == 1 {
+		return &connectionFailure{sent: true, err: errors.New("the connection ended before the answer")}
+	}
+	return err
+}
+
+func TestAnUploadWhoseRenameAnswerIsLostHasLanded(t *testing.T) {
+	withOwnTag(t, func(e *wbEnv) {
+		e.writeExternal("there.txt", "v1")
+		var lost atomic.Int32
+		e.swapConnector(func(real HdfsAccessor) HdfsAccessor { return lostAnswer{real, &lost} })
+		for _, name := range []string{"new.txt", "there.txt"} {
+			lost.Store(0)
+			for _, content := range []string{"ours", "ours again"} {
+				e.writeLocal(name, content)
+				assert.Empty(t, e.drain())
+				assert.Equal(t, content, e.readRemote(name))
+			}
+			assert.EqualValues(t, 2, lost.Load(), name)
+			assert.Empty(t, e.conflictFiles(name))
+		}
+	})
+}
+
+func TestARefusedDeleteOfAFolderListsItOnlyWhenNothingIsKnown(t *testing.T) {
+	withOwnTag(t, func(e *wbEnv) {
+		require.NoError(t, os.Mkdir(e.local("d"), 0755))
+		for _, name := range []string{"d/a", "d/b"} {
+			e.writeLocal(name, "x")
+		}
+		require.Empty(t, e.drain())
+		c := counted(e)
+		lists := func() int { _, n := c.in(e.remote("d")); return n }
+		e.refusesDelete("d")
+		assert.Equal(t, 0, lists(), "a file in it is known")
+
+		// Another client deletes both files, and a leftover is all that is there.
+		for _, name := range []string{"d/a", "d/b"} {
+			require.NoError(t, e.ext.Remove(e.remote(name)))
+		}
+		e.writeExternal("d/.hopsfs-"+someHash+"-"+ownTag, "x")
+		assert.Eventually(t, func() bool { return os.Remove(e.local("d")) == nil }, 4*CacheAttrsTimeDuration, time.Second)
+		assert.True(t, e.gone("d"))
 	})
 }

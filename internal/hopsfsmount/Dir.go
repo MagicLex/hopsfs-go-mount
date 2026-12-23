@@ -426,8 +426,11 @@ func (dir *DirINode) Remove(ctx context.Context, req *fuse.RemoveRequest) error 
 	}
 	asked := dir.markAbsent()
 	err := dir.FileSystem.getDFSConnector().Remove(targetPath)
-	if err == syscall.ENOTEMPTY && wb != nil && wb.removeLeftovers(targetPath) {
-		err = dir.FileSystem.getDFSConnector().Remove(targetPath)
+	if err == syscall.ENOTEMPTY && wb != nil {
+		sub, _ := dir.getChildInode(Remove, req.Name).(*DirINode)
+		if !sub.hasVisibleChild() && wb.removeLeftovers(targetPath) {
+			err = dir.FileSystem.getDFSConnector().Remove(targetPath)
+		}
 	}
 	if err == nil {
 		dir.entriesChanged.Store(true)
@@ -625,6 +628,9 @@ func (srcParent *DirINode) renameInt(operationName, oldName, newName string, dst
 		}
 	}
 
+	if wb != nil {
+		defer wb.moving(oldPath)()
+	}
 	asked := srcParent.markAbsent()
 	if err := srcParent.FileSystem.getDFSConnector().Rename2(oldPath, newPath, options); err != nil {
 		dstDir.nameAppeared(newName) // it may have run, or another client made it

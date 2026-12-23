@@ -94,11 +94,12 @@ type WriteBehind struct {
 	bytes   int64
 	fenced  bool
 	closed  bool
-	ownTag  string // the tag this mount was given, when it has the form of one: no other living mount has it
+	ownTag  string          // the tag this mount was given, when it has the form of one: no other living mount has it
+	moves   map[string]bool // paths whose rename is on its way to HopsFS
 }
 
 func NewWriteBehind(fs *FileSystem) *WriteBehind {
-	wb := &WriteBehind{fs: fs, entries: map[string]*wbEntry{}}
+	wb := &WriteBehind{fs: fs, entries: map[string]*wbEntry{}, moves: map[string]bool{}}
 	if WriteBehindTempTag == "" {
 		WriteBehindTempTag, _ = os.Hostname() // every sandbox has the same one
 	} else if wbTagOnly.MatchString(WriteBehindTempTag) {
@@ -456,7 +457,7 @@ func (wb *WriteBehind) publishGen(e *wbEntry, p string, base *Attrs, gen uint64,
 	var conflictPath string
 	stagedMtime, err := file.stagedMtime()
 	if err == nil {
-		tuple, conflictPath, err = wb.publish(file, p, base, gen)
+		tuple, conflictPath, err = wb.publish(e, p, base, gen)
 	}
 
 	wb.mu.Lock()
@@ -516,24 +517,69 @@ func (wb *WriteBehind) releaseIfClean(file *FileINode, e *wbEntry) {
 	}
 }
 
-// How often an upload writes its temp at most, when another client deletes it before the rename.
+// How often an upload writes its temp at most, when it is gone before its rename or its folder moved.
 const wbTempWrites = 3
 
 var errTempGone = errors.New("the hidden upload file is gone")
 
 // Writes the staged content to the temp, reads its tuple, and publishes it. Returns the new
-// base, or the conflict file our bytes went to, or the error.
-func (wb *WriteBehind) publish(file *FileINode, p string, base *Attrs, gen uint64) (Attrs, string, error) {
+// base, or the conflict file our bytes went to, or the error. A rename of the file or a folder above it
+// may run meanwhile: then the content goes to the path the file has now.
+func (wb *WriteBehind) publish(e *wbEntry, p string, base *Attrs, gen uint64) (Attrs, string, error) {
 	for write := 1; ; write++ {
-		tuple, conflict, err := wb.publishOnce(file, p, base, gen)
+		tuple, conflict, err := wb.publishOnce(e, p, base, gen)
 		if !errors.Is(err, errTempGone) || write == wbTempWrites {
 			return tuple, conflict, err
 		}
-		logger.Warn("Write-behind upload: the hidden file is gone, it is written again", logger.Fields{Operation: Flush, Path: p})
+		now, known := wb.pathAfterMoves(e)
+		if !known {
+			return Attrs{}, "", fmt.Errorf("%w, and a rename of %s has not ended", err, now)
+		}
+		logger.Warn("Write-behind upload: the hidden file is gone, it is written again", logger.Fields{Operation: Flush, Path: p, To: now})
+		p = now
 	}
 }
 
-func (wb *WriteBehind) publishOnce(file *FileINode, p string, base *Attrs, gen uint64) (Attrs, string, error) {
+// moving marks the path as one whose rename is on its way to HopsFS, until the returned function runs.
+func (wb *WriteBehind) moving(p string) (ended func()) {
+	wb.mu.Lock()
+	defer wb.mu.Unlock()
+	wb.moves[p] = true
+	return func() {
+		wb.mu.Lock()
+		defer wb.mu.Unlock()
+		delete(wb.moves, p)
+		wb.cond.Broadcast()
+	}
+}
+
+// onTheMove: a rename that takes p along is on its way. Caller holds wb.mu.
+func (wb *WriteBehind) onTheMove(p string) bool {
+	for moved := range wb.moves {
+		if inScope(p, moved) {
+			return true
+		}
+	}
+	return false
+}
+
+// pathAfterMoves returns the path of e once no rename that takes it along is on its way, and false when
+// one still is after WriteBehindWait. A rename takes no lock of e's file once it is marked.
+func (wb *WriteBehind) pathAfterMoves(e *wbEntry) (string, bool) {
+	deadline := time.Now().Add(WriteBehindWait)
+	wb.mu.Lock()
+	defer wb.mu.Unlock()
+	for wb.onTheMove(e.path) {
+		if time.Now().After(deadline) {
+			return e.path, false
+		}
+		wb.waitUntil(deadline)
+	}
+	return e.path, true
+}
+
+func (wb *WriteBehind) publishOnce(e *wbEntry, p string, base *Attrs, gen uint64) (Attrs, string, error) {
+	file := e.file
 	file.lockFileHandles()
 	lrwfp, ok := file.fileProxy.(*LocalRWFileProxy)
 	file.unlockFileHandles()
@@ -551,9 +597,27 @@ func (wb *WriteBehind) publishOnce(file *FileINode, p string, base *Attrs, gen u
 		if err == nil {
 			break
 		}
+		wb.mu.Lock()
+		moved := e.path != p || err == syscall.ENOENT && wb.onTheMove(p)
+		wb.mu.Unlock()
+		if moved {
+			return Attrs{}, "", errTempGone
+		}
 		if err == errTempGone || IsSuccessOrNonRetriableError(err) || !op.ShouldRetry("write-behind upload of %s: %s", p, err) {
 			return Attrs{}, "", err
 		}
+	}
+	wb.mu.Lock()
+	moved := e.path != p
+	wb.mu.Unlock()
+	if moved {
+		// The temp may stand in a new folder that took the old path.
+		if current, err := wb.fs.getDFSConnector().Stat(temp); err == nil && sameVersion(current, tuple) {
+			if err := wb.fs.getDFSConnector().Remove(temp); err != nil {
+				logger.Warn("Write-behind upload: a hidden file stays at the path before a rename", logger.Fields{Operation: Flush, Path: temp, Error: err})
+			}
+		}
+		return Attrs{}, "", errTempGone
 	}
 
 	// Each call asks the pool: a connector kept for several calls would queue them on itself
@@ -589,17 +653,17 @@ func (wb *WriteBehind) publishOnce(file *FileINode, p string, base *Attrs, gen u
 	return tuple, "", nil
 }
 
-// renameTemp gives the temp the name to. When the temp is gone it returns errTempGone, or nil if that
-// name has the temp's file already.
+// renameTemp gives the temp the name to. When the temp is gone, or the answer was lost, it looks whether
+// that name has the temp's file already. It returns errTempGone when the temp is at neither.
 func (wb *WriteBehind) renameTemp(temp, to string, tuple Attrs, options hdfs.RenameOptions) error {
 	err := wb.fs.getDFSConnector().Rename2(temp, to, options)
-	if err != syscall.ENOENT {
+	if err != syscall.ENOENT && !maybeRan(err) {
 		return err
 	}
 	if current, statErr := wb.fs.getDFSConnector().Stat(to); statErr == nil && sameVersion(current, tuple) {
 		return nil
 	}
-	if _, statErr := wb.fs.getDFSConnector().Stat(temp); statErr == syscall.ENOENT {
+	if _, statErr := wb.fs.getDFSConnector().Stat(temp); err == syscall.ENOENT && statErr == syscall.ENOENT {
 		return errTempGone
 	}
 	return err
