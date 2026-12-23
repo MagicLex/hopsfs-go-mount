@@ -39,6 +39,7 @@ func localStaging(t *testing.T) {
 // closes it: its upload is queued and HopsFS does not have the file.
 func (f *trackerFixture) createdAndClosed(t *testing.T, dir *DirINode, name, content string) *FileINode {
 	ctx := context.Background()
+	dir.writeAccess.pass(f.fs, dir.AbsolutePath()) // the fixture has no HopsFS to ask
 	req := &fuse.CreateRequest{Name: name, Flags: fuse.OpenReadWrite | fuse.OpenCreate, Mode: 0644,
 		Header: fuse.Header{Uid: uint32(os.Getuid()), Gid: uint32(os.Getgid())}}
 	node, handle, err := dir.Create(ctx, req, &fuse.CreateResponse{})
