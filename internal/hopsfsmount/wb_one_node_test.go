@@ -169,7 +169,7 @@ func TestRenameOntoAPathAWriterHoldsOpenUploadsNothingOfThatWriter(t *testing.T)
 	// renameInt's steps once HopsFS renamed src onto dst.
 	oldPath, newPath := src.AbsolutePath(), dst.AbsolutePath()
 	dst.lockData()
-	dst.unlink(newPath)
+	dst.unlink(newPath, true)
 	dst.unlockData()
 	wb.renamed(oldPath, newPath)
 	dir.removeChildIfSame("src", src)

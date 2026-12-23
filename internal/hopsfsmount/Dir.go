@@ -385,18 +385,22 @@ func (dir *DirINode) Remove(ctx context.Context, req *fuse.RemoveRequest) error 
 	logger.Debug("Removing path", logger.Fields{Operation: Remove, Path: targetPath})
 	file, _ := dir.getChildInode(Remove, req.Name).(*FileINode)
 	wb := dir.FileSystem.WB
-	if file != nil {
-		unlock, err := file.lockForUnlink()
-		if err != nil {
-			return err
-		}
-		defer unlock()
-		if wb != nil && dir.removeNeverLanded(req.Name, targetPath, file) {
-			return nil
-		}
-	} else if wb != nil {
+	if wb != nil && (file == nil || wb.ofAnotherNode(targetPath, file)) {
 		if err := wb.settle(targetPath); err != nil && err != syscall.EIO {
 			return err
+		}
+	}
+	locked := false
+	if file != nil {
+		var err error
+		if locked, err = file.lockForUnlink(); err != nil {
+			return err
+		}
+		if locked {
+			defer file.unlockData()
+		}
+		if wb != nil && dir.removeNeverLanded(req.Name, targetPath, file) {
+			return nil
 		}
 	}
 	asked := dir.markAbsent()
@@ -404,7 +408,7 @@ func (dir *DirINode) Remove(ctx context.Context, req *fuse.RemoveRequest) error 
 	if err == nil {
 		dir.entriesChanged.Store(true)
 		if file != nil {
-			file.unlink(targetPath)
+			file.unlink(targetPath, locked)
 		}
 		dir.removeChildInode(Remove, req.Name)
 		dir.nameRemoved(req.Name)
@@ -414,6 +418,12 @@ func (dir *DirINode) Remove(ctx context.Context, req *fuse.RemoveRequest) error 
 		}
 		logger.Info("Removed path", logger.Fields{Operation: Remove, Path: targetPath})
 	} else {
+		if err == syscall.ENOENT && wb != nil {
+			wb.unlinked(targetPath) // another client deleted it: the conflict that left here ends too
+			if file != nil {
+				file.closeDroppedStaging()
+			}
+		}
 		logger.Warn("Failed to remove path", logger.Fields{Operation: Remove, Path: targetPath, Error: err})
 	}
 	return err
@@ -551,6 +561,9 @@ func (srcParent *DirINode) renameInt(operationName, oldName, newName string, dst
 
 	wb := srcParent.FileSystem.WB
 	replaced, _ := dstInode.(*FileINode)
+	if srcInode == dstInode {
+		replaced = nil // one file under both names
+	}
 	if wb != nil {
 		// HopsFS renames what it has: queue a file written and not closed, then wait for both
 		// sides' uploads, so the rename moves current content.
@@ -565,18 +578,21 @@ func (srcParent *DirINode) renameInt(operationName, oldName, newName string, dst
 		if err := wb.settle(oldPath); err != nil {
 			return err
 		}
-		if replaced == nil || options&hdfs.RENAME_NOREPLACE != 0 {
+		if replaced == nil || options&hdfs.RENAME_NOREPLACE != 0 || wb.ofAnotherNode(newPath, replaced) {
 			if err := wb.settle(newPath); err != nil {
 				return err
 			}
 		}
 	}
+	replacedLocked := false
 	if replaced != nil {
-		unlock, err := replaced.lockForUnlink()
-		if err != nil {
+		var err error
+		if replacedLocked, err = replaced.lockForUnlink(); err != nil {
 			return err
 		}
-		defer unlock()
+		if replacedLocked {
+			defer replaced.unlockData()
+		}
 	}
 
 	asked := srcParent.markAbsent()
@@ -588,7 +604,7 @@ func (srcParent *DirINode) renameInt(operationName, oldName, newName string, dst
 	srcParent.entriesChanged.Store(true)
 	dstDir.entriesChanged.Store(true)
 	if replaced != nil {
-		replaced.unlink(newPath)
+		replaced.unlink(newPath, replacedLocked)
 	}
 
 	if StagingCache != nil {
@@ -665,7 +681,7 @@ func (dir *DirINode) removeNeverLanded(name, targetPath string, file *FileINode)
 	if !dir.FileSystem.WB.cancelNew(targetPath) {
 		return false
 	}
-	file.unlink(targetPath)
+	file.unlink(targetPath, true)
 	dir.removeChildInode(Remove, name)
 	dir.nameRemoved(name)
 	dir.addNegativeCacheEntry(name, asked)

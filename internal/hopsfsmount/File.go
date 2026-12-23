@@ -262,40 +262,44 @@ func (file *FileINode) closeDroppedStaging() {
 // is marked, no write, close or upload of it runs in between. An upload already running ends
 // first. With write-behind it is EBUSY past WriteBehindWait. Without, the change goes on after
 // syncUnlinkWait, since the folder's lookups wait too, and the close that still uploads finds the
-// mark before its next attempt. The caller runs unlock.
-func (file *FileINode) lockForUnlink() (unlock func(), err error) {
+// mark before its next attempt. The caller unlocks when locked.
+func (file *FileINode) lockForUnlink() (locked bool, err error) {
 	wait := syncUnlinkWait
 	if file.FileSystem.WB != nil {
 		wait = WriteBehindWait
 	}
 	if lockBy(&file.dataMutex, time.Now().Add(wait)) {
-		file.closePendingWriter()
-		return file.unlockData, nil
+		return true, nil
 	}
 	if file.FileSystem.WB != nil {
-		return nil, syscall.EBUSY
+		return false, syscall.EBUSY
 	}
-	return func() {}, nil
+	return false, nil
 }
 
+// Past it, the upload attempt already running can still bring the file back, or end a file made
+// there since, as HopsFS completes a file by path.
 const syncUnlinkWait = 5 * time.Second
 
-// closePendingWriter ends the writer a new file keeps from its create. HopsFS completes a file by
-// path, so this runs while the path is the file's: later it would end the file made there since.
-// Caller holds dataMutex.
+// closePendingWriter ends the writer a new file keeps from its create, once HopsFS deleted or
+// replaced the file: a refused change must leave it to the file's close. HopsFS completes a file by
+// path, so it runs before this mount can make another file there. Caller holds dataMutex.
 func (file *FileINode) closePendingWriter() {
 	if w := file.pendingDFSWriter; w != nil {
 		file.pendingDFSWriter = nil
 		if err := w.Close(); err != nil {
-			logger.Warn("Failed to close the DFS writer of a file about to be deleted", file.logInfo(logger.Fields{Operation: Close, Error: err}))
+			logger.Warn("Closed the DFS writer of a deleted file", file.logInfo(logger.Fields{Operation: Close, Error: err}))
 		}
 	}
 }
 
 // unlink records that p, the file's path, is no longer its name: its pending upload is dropped,
-// and a handle still open reads and writes the staged copy until its close.
-// With write-behind, caller holds dataMutex.
-func (file *FileINode) unlink(p string) {
+// and a handle still open reads and writes the staged copy until its close. locked: the caller
+// holds dataMutex, as with write-behind it always does.
+func (file *FileINode) unlink(p string, locked bool) {
+	if locked {
+		file.closePendingWriter()
+	}
 	file.unlinked.Store(true)
 	if wb := file.FileSystem.WB; wb != nil {
 		wb.unlinked(p)
@@ -634,6 +638,12 @@ func (file *FileINode) setattrUnlinked(req *fuse.SetattrRequest) error {
 		if req.Valid.Mode() {
 			attrs.Mode = req.Mode
 		}
+		if req.Valid.Uid() {
+			attrs.Uid = req.Uid
+		}
+		if req.Valid.Gid() {
+			attrs.Gid = req.Gid
+		}
 		if req.Valid.Mtime() {
 			attrs.Mtime = req.Mtime
 		}
@@ -656,12 +666,13 @@ func (file *FileINode) truncateWithoutHandle(ctx context.Context, size int64) er
 
 	file.lockFile()
 	own, err := file.NewFileHandle(true, fuse.OpenReadOnly)
+	gone := file.unlinked.Load() && !file.heldBeside(own) // as in Open
+	if gone && own != nil {
+		file.RemoveHandle(own)
+	}
 	file.unlockFile()
-	if file.unlinked.Load() && !file.heldBeside(own) {
-		if own != nil {
-			file.RemoveHandle(own)
-		}
-		return syscall.ESTALE // as in Open
+	if gone {
+		return syscall.ESTALE
 	}
 	if err != nil {
 		return err

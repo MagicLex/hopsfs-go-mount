@@ -144,6 +144,14 @@ func (wb *WriteBehind) heldByOther(p string, file *FileINode, operation string) 
 	return false
 }
 
+// ofAnotherNode reports whether an upload of p belongs to a node other than file.
+func (wb *WriteBehind) ofAnotherNode(p string, file *FileINode) bool {
+	wb.mu.Lock()
+	defer wb.mu.Unlock()
+	e, ok := wb.entries[p]
+	return ok && e.file != file
+}
+
 // Admits a change to file's content: refused once writes are fenced, else the file is registered
 // before it changes, so a stop's snapshot holds every change it let in. Caller holds file.dataMutex.
 func (wb *WriteBehind) admit(file *FileINode) error {
@@ -699,7 +707,7 @@ func (wb *WriteBehind) Stop(timeout time.Duration) ([]Unresolved, bool) {
 			busy = append(busy, Unresolved{Path: file.AbsolutePath(), Error: "still being written at the stop deadline"})
 			continue
 		}
-		if file.isDirty {
+		if file.isDirty && !file.unlinked.Load() { // deleted since the snapshot
 			if size, err := file.stagedSize(); err == nil {
 				if _, err := wb.enqueueBy(file, size, deadline, false); err == nil {
 					file.isDirty = false

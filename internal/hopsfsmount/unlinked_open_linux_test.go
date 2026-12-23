@@ -8,6 +8,7 @@ package hopsfsmount
 // Results are read back through a second client.
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -162,20 +163,41 @@ func TestACloseOfADeletedFileLeavesTheNewOneOpen(t *testing.T) {
 	})
 }
 
-// HopsFS refuses the delete: the file is as before, and its close uploads it.
-func TestARefusedDeleteOfAnOpenFileLosesNothing(t *testing.T) {
-	withAndWithoutWriteBehind(t, func(t *testing.T, e *wbEnv) {
-		require.NoError(t, os.Mkdir(e.local("ro"), 0755))
-		f := e.openChanged("ro/f", true)
-		defer f.Close()
-		require.NoError(t, e.ext.Chmod(e.remote("ro"), 0555))
-		t.Cleanup(func() { e.ext.Chmod(e.remote("ro"), 0755) })
+// HopsFS refuses the delete, or the rename over it: the file is as before, and its close uploads it.
+func TestARefusedChangeOfAnOpenFileLosesNothing(t *testing.T) {
+	for _, onHopsFS := range []bool{false, true} {
+		for _, rename := range []bool{false, true} {
+			t.Run(fmt.Sprintf("onHopsFS=%v rename=%v", onHopsFS, rename), func(t *testing.T) {
+				withAndWithoutWriteBehind(t, func(t *testing.T, e *wbEnv) {
+					// With write-behind HopsFS is not asked about a file it does not have.
+					if onHopsFS || e.fs.WB == nil {
+						refusedChange(t, e, onHopsFS, rename)
+					}
+				})
+			})
+		}
+	}
+}
+
+func refusedChange(t *testing.T, e *wbEnv, onHopsFS, rename bool) {
+	require.NoError(t, os.Mkdir(e.local("ro"), 0755))
+	f := e.openChanged("ro/f", onHopsFS)
+	defer f.Close()
+	e.writeLocal("other", "new")
+	e.landed()
+	require.NoError(t, e.ext.Chmod(e.remote("ro"), 0555))
+	defer e.ext.Chmod(e.remote("ro"), 0755)
+	if rename {
+		require.Error(t, os.Rename(e.local("other"), e.local("ro/f")))
+	} else {
 		require.Error(t, os.Remove(e.local("ro/f")))
+	}
+	if onHopsFS { // its close makes the file again, which the folder has to allow
 		require.NoError(t, e.ext.Chmod(e.remote("ro"), 0755))
-		require.NoError(t, f.Close())
-		e.landed()
-		assert.Equal(t, "OLD BYTES", e.readRemote("ro/f"))
-	})
+	}
+	require.NoError(t, f.Close())
+	e.landed()
+	assert.Equal(t, "OLD BYTES", e.readRemote("ro/f"))
 }
 
 func TestADeleteDuringTheUploadWaitsForItAndWins(t *testing.T) {
@@ -218,5 +240,93 @@ func TestADeleteOfAQueuedChangeUploadsNothing(t *testing.T) {
 		release()
 		assert.Empty(t, e.drain())
 		assert.Equal(t, map[string]string{"busy": "b"}, e.onHopsFS())
+	})
+}
+
+// Another client deleted the file, so its upload ended as a conflict: rm clears that.
+func TestADeleteClearsTheConflictOfAFileAnotherClientDeleted(t *testing.T) {
+	withWriteBehind(t, func(e *wbEnv) {
+		e.writeLocal("f", "old")
+		e.landed()
+		reached, release := e.hold("before-publish", "f")
+		release = sync.OnceFunc(release)
+		defer release()
+		e.writeLocal("f", "changed")
+		waitFor(t, reached)
+		require.NoError(t, e.ext.Remove(e.remote("f")))
+		release()
+		require.Len(t, e.drain(), 1)
+		os.Remove(e.local("f")) // HopsFS has no f, so it may answer ENOENT
+		assert.Empty(t, e.drain())
+		e.writeLocal("f", "again")
+		e.landed()
+		assert.Equal(t, "again", e.readRemote("f"))
+	})
+}
+
+// The stop has the file in its snapshot and waits for another one when the delete comes.
+func TestAStopUploadsNothingOfAFileDeletedMeanwhile(t *testing.T) {
+	withWriteBehind(t, func(e *wbEnv) {
+		first, second := e.openChanged("a", false), e.openChanged("b", false)
+		defer first.Close()
+		defer second.Close()
+		nodes := map[string]*FileINode{}
+		for _, name := range []string{"a", "b"} {
+			node, err := e.fs.fileNode(e.remote(name))
+			require.NoError(t, err)
+			nodes[name] = node
+			node.lockData()
+		}
+		stopped := make(chan []Unresolved, 1)
+		go func() {
+			out, _ := e.fs.WB.Stop(20 * time.Second)
+			stopped <- out
+		}()
+		require.Eventually(t, e.fs.WB.isFenced, 5*time.Second, time.Millisecond)
+		time.Sleep(50 * time.Millisecond) // the stop has its snapshot and waits for one of the two
+		for _, name := range []string{"a", "b"} {
+			node := nodes[name]
+			node.unlink(e.remote(name), true)
+		}
+		for _, node := range nodes {
+			node.unlockData()
+		}
+		assert.Empty(t, <-stopped)
+		assert.Empty(t, e.onHopsFS())
+	})
+}
+
+// A failed stat takes an open file's node out of its folder, and a lookup makes a second one. The
+// first one's upload still counts: a delete waits for it.
+func TestADeleteWaitsForTheUploadOfAnotherNodeOfThePath(t *testing.T) {
+	withWriteBehind(t, func(e *wbEnv) {
+		f := e.openChanged("f", true)
+		defer f.Close()
+		dir := dirNode(e)
+		first, err := e.fs.fileNode(e.remote("f"))
+		require.NoError(t, err)
+		require.True(t, dir.removeChildIfSame("f", first))
+		second, err := dir.Lookup(context.Background(), "f")
+		require.NoError(t, err)
+		require.NotSame(t, first, second)
+		reached, release := e.hold("before-publish", "f")
+		release = sync.OnceFunc(release)
+		defer release()
+		require.NoError(t, f.Close())
+		waitFor(t, reached)
+		removed := make(chan struct{})
+		go func() {
+			os.Remove(e.local("f"))
+			close(removed)
+		}()
+		select {
+		case <-removed:
+			t.Error("the delete ended during the upload")
+		case <-time.After(300 * time.Millisecond):
+		}
+		release()
+		<-removed
+		assert.Empty(t, e.drain())
+		assert.Empty(t, e.onHopsFS())
 	})
 }
