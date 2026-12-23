@@ -317,9 +317,16 @@ func (dir *DirINode) Remove(ctx context.Context, req *fuse.RemoveRequest) error 
 	}
 
 	logger.Debug("Removing path", logger.Fields{Operation: Remove, Path: targetPath})
+	file, _ := dir.getChildInode(Remove, req.Name).(*FileINode)
+	if file != nil {
+		defer file.lockForUnlink()()
+	}
 	err := dir.FileSystem.getDFSConnector().Remove(targetPath)
 	if err == nil {
 		dir.entriesChanged.Store(true)
+		if file != nil {
+			file.unlinked.Store(true)
+		}
 		dir.removeChildInode(Remove, req.Name)
 		dir.addNegativeCacheEntry(req.Name)
 		if StagingCache != nil {
@@ -458,12 +465,19 @@ func (srcParent *DirINode) renameInt(operationName, oldName, newName string, dst
 	srcInode := srcParent.getChildInode(operationName, oldName)
 	dstInode := dstDir.getChildInode(operationName, newName)
 
+	replaced, _ := dstInode.(*FileINode)
+	if replaced != nil {
+		defer replaced.lockForUnlink()()
+	}
 	if err := srcParent.FileSystem.getDFSConnector().Rename2(oldPath, newPath, options); err != nil {
 		logger.Error("Rename failed at the backend", logger.Fields{Operation: operationName, From: oldPath, To: newPath, Error: err})
 		return err
 	}
 	srcParent.entriesChanged.Store(true)
 	dstDir.entriesChanged.Store(true)
+	if replaced != nil {
+		replaced.unlinked.Store(true)
+	}
 
 	if StagingCache != nil {
 		StagingCache.Rename(oldPath, newPath)
