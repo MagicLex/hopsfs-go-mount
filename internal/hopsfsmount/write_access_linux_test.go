@@ -110,18 +110,16 @@ func TestAReadOnlyFileThatHasNotLandedIsNotOpenedForWriting(t *testing.T) {
 }
 
 func TestNewFilesInAFolderShareOneAccessCheck(t *testing.T) {
+	setForTest(t, &CacheAttrsTimeDuration, 10*time.Minute) // the 50 files take one answer's time on a loaded box too
 	withWriteBehind(t, func(e *wbEnv) {
 		require.NoError(t, e.ext.Mkdir(e.remote("theirs"), 0755))
 		_, err := os.Stat(e.local("theirs"))
 		require.NoError(t, err)
 		c := counted(e)
-		start := time.Now()
 		for i := 0; i < 50; i++ {
 			e.writeLocal("theirs/"+strconv.Itoa(i), "x")
 		}
-		if time.Since(start) < CacheAttrsTimeDuration {
-			assert.Equal(t, 1, c.checks(), "access checks for 50 new files")
-		}
+		assert.Equal(t, 1, c.checks(), "access checks for 50 new files")
 		require.NoError(t, os.Mkdir(e.local("ours"), 0755))
 		before := c.checks()
 		e.writeLocal("ours/a", "x")
