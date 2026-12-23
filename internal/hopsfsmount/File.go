@@ -535,13 +535,11 @@ func (file *FileINode) Fsync(ctx context.Context, req *fuse.FsyncRequest) error 
 // until that generation landed. delaySyncUntilClose does not apply: fsync is the durability point.
 func (file *FileINode) fsyncWriteBehind() error {
 	wb := file.FileSystem.WB
-	path := file.AbsolutePath()
 	file.lockData()
 	if file.unlinked.Load() {
 		file.unlockData()
 		return nil
 	}
-	var gen uint64
 	if file.isDirty {
 		size, err := file.stagedSize()
 		if err != nil {
@@ -549,19 +547,17 @@ func (file *FileINode) fsyncWriteBehind() error {
 			return err
 		}
 		file.isDirty = false
-		if gen, err = wb.enqueue(file, size); err != nil {
+		if _, err = wb.enqueue(file, size); err != nil {
 			file.unlockData()
 			return err
 		}
-	} else {
-		var ok bool
-		if gen, ok = wb.fsyncGen(file); !ok {
-			file.unlockData()
-			return nil
-		}
 	}
+	e, gen := wb.fsyncGen(file)
 	file.unlockData()
-	return wb.await(path, gen)
+	if e == nil {
+		return nil // all of it is on HopsFS
+	}
+	return wb.await(e, gen)
 }
 
 // Invalidates metadata cache, so next ls or stat gives up-to-date file attributes
@@ -1087,11 +1083,31 @@ func (file *FileINode) takeOpened(flags fuse.OpenFlags, opened *Attrs) error {
 	return nil
 }
 
-// leaveFolder takes the node out of its folder, as its name is another file's now.
-func (file *FileINode) leaveFolder() {
+// leaveFolder takes the node out of its folder, as its name is another file's now, and reports whether it was there.
+func (file *FileINode) leaveFolder() bool {
 	name, parent := file.nameAndParent()
-	if dir := baseOf(parent); dir != nil && dir.removeChildIfSame(name, file) {
-		dir.FileSystem.tracker.retire(&file.trackedNode)
+	dir := baseOf(parent)
+	if dir == nil || !dir.removeChildIfSame(name, file) {
+		return false
+	}
+	dir.FileSystem.tracker.retire(&file.trackedNode)
+	return true
+}
+
+// holdsAnother reports whether a reader here holds a file that is not the one with id inode. Its size and
+// times stay those of the reader's file: the kernel cuts and fills reads by them, and has its pages.
+func (file *FileINode) holdsAnother(inode uint64) bool {
+	return sameFile(file.proxyInode.Load(), inode) != nil
+}
+
+// outlivesItsName keeps the attributes of a file that a reader holds until expires, and has the kernel look
+// the name up again: it is another file's, or gone. Attr and Open exclude each other, so the reader is not
+// newer than the answer that says so.
+func (file *FileINode) outlivesItsName(expires time.Time) {
+	file.updateAttrs(func(attrs *Attrs) { attrs.Expires = expires })
+	name, parent := file.nameAndParent()
+	if invalidate := file.FileSystem.invalidateEntry; file.leaveFolder() && invalidate != nil {
+		go invalidate(parent.(fs.Node), name) // outside the request, which may hold the folder's lock in the kernel
 	}
 }
 

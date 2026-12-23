@@ -332,7 +332,7 @@ func (m movedConnector) CreateFileWithGroup(p string, mode os.FileMode, overwrit
 }
 
 // A program closes D/f.txt after "mv D E" has passed its wait for uploads, and "mkdir D" follows. The
-// upload is held until both are done, at each point where they can meet it.
+// upload is held until both are done, at each point where they could meet it if it did not wait by itself.
 func TestAnUploadFollowsItsFolderToItsNewName(t *testing.T) {
 	for _, at := range []string{"before the hidden file is made", "while it is open", "once it is complete"} {
 		t.Run(at, func(t *testing.T) {
@@ -365,7 +365,10 @@ func TestAnUploadFollowsItsFolderToItsNewName(t *testing.T) {
 				for _, acc := range real {
 					e.fs.HdfsAccessors = append(e.fs.HdfsAccessors, movedConnector{acc, e.remote("D"), func() {
 						assert.NoError(t, f.Close())
-						<-uploading
+						select {
+						case <-uploading:
+						case <-time.After(2 * time.Second): // it waits for the rename
+						}
 					}, meet("before the hidden file is made"), meet("while it is open")})
 				}
 				e.fs.hdfsAccessorsLock.Unlock()

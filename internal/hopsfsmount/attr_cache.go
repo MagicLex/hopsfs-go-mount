@@ -38,8 +38,8 @@ func (c *attrCache) attrs() Attrs {
 	return c.attr
 }
 
-// shownAttrs is what stat answers: the cached attributes, with the kept identity while HopsFS
-// has the version it was kept for. Any other version shows its own values.
+// shownAttrs is what stat answers: the cached attributes, with the kept inode while HopsFS has the
+// file it was kept for, and the kept times while it has that version. Another file shows its own.
 func (c *attrCache) shownAttrs() Attrs {
 	c.attrMu.Lock()
 	defer c.attrMu.Unlock()
@@ -48,9 +48,15 @@ func (c *attrCache) shownAttrs() Attrs {
 
 func (c *attrCache) shownLocked() Attrs {
 	a, k := c.attr, c.kept
+	if k == nil || a.Inode != k.landed.Inode {
+		return a
+	}
+	// The number stays while HopsFS has this file, written since or not: SQLite refuses to write a
+	// file whose number changed since its open.
+	a.Inode = k.inode
 	// Attr copies the staged file's mtime while a local copy is open.
-	if k != nil && a.Inode == k.landed.Inode && a.Size == k.landed.Size && (a.Mtime.Equal(k.landed.Mtime) || a.Mtime.Equal(k.mtime)) {
-		a.Inode, a.Mtime, a.Ctime = k.inode, k.mtime, k.ctime
+	if a.Size == k.landed.Size && (a.Mtime.Equal(k.landed.Mtime) || a.Mtime.Equal(k.mtime)) {
+		a.Mtime, a.Ctime = k.mtime, k.ctime
 	}
 	return a
 }

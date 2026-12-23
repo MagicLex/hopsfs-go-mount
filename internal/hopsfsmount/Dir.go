@@ -608,9 +608,11 @@ func (srcParent *DirINode) renameInt(operationName, oldName, newName string, dst
 				return err
 			}
 		}
-		if err := wb.settle(oldPath); err != nil {
+		moved, err := wb.moving(oldPath)
+		if err != nil {
 			return err
 		}
+		defer moved()
 		if replaced == nil || options&hdfs.RENAME_NOREPLACE != 0 || wb.ofAnotherNode(newPath, replaced) {
 			if err := wb.settle(newPath); err != nil {
 				return err
@@ -628,9 +630,6 @@ func (srcParent *DirINode) renameInt(operationName, oldName, newName string, dst
 		}
 	}
 
-	if wb != nil {
-		defer wb.moving(oldPath)()
-	}
 	asked := srcParent.markAbsent()
 	if err := srcParent.FileSystem.getDFSConnector().Rename2(oldPath, newPath, options); err != nil {
 		dstDir.nameAppeared(newName) // it may have run, or another client made it
@@ -646,8 +645,18 @@ func (srcParent *DirINode) renameInt(operationName, oldName, newName string, dst
 	if StagingCache != nil {
 		StagingCache.Rename(oldPath, newPath)
 	}
+	moveNode := func() {
+		switch n := srcInode.(type) {
+		case *FileINode:
+			n.move(dstDir, newName)
+		case *DirINode:
+			n.move(dstDir, newName)
+		}
+	}
 	if wb != nil {
-		wb.renamed(oldPath, newPath)
+		wb.renamed(oldPath, newPath, moveNode)
+	} else {
+		moveNode()
 	}
 
 	// Source side: oldName no longer exists at srcParent.
@@ -669,14 +678,12 @@ func (srcParent *DirINode) renameInt(operationName, oldName, newName string, dst
 	// would have intercepted before reaching this function).
 	if fnode, ok := srcInode.(*FileINode); ok {
 		logger.Trace("Rename src is file", logger.Fields{Operation: operationName, From: oldPath, To: newPath})
-		fnode.move(dstDir, newName)
 		srcParent.FileSystem.tracker.moved(&fnode.trackedNode, &dstDir.baseDirNode, newName)
 		dstDir.adoptChildInode(Rename, newName, fnode)
 	}
 
 	if dnode, ok := srcInode.(*DirINode); ok {
 		logger.Trace("Rename src is dir", logger.Fields{Operation: operationName, From: oldPath, To: newPath})
-		dnode.move(dstDir, newName)
 		srcParent.FileSystem.dirMoves.Add(1)
 		srcParent.FileSystem.tracker.moved(&dnode.trackedNode, &dstDir.baseDirNode, newName)
 		dstDir.adoptChildInode(Rename, newName, dnode)

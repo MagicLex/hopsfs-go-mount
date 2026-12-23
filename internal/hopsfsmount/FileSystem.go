@@ -39,13 +39,15 @@ type FileSystem struct {
 	FsInfo              FsInfo                   // Usage of HDFS, including capacity, remaining, used sizes.
 	WB                  *WriteBehind             // Write-behind uploads; nil when off
 
-	closeOnUnmount            []io.Closer         // list of opened files (zip archives) to be closed on unmount
-	closeOnUnmountLock        sync.Mutex          // mutex to protect closeOnUnmount
-	virtualRootCollisions     map[string]bool     // Configured virtual root names that collide with a real backend entry at the mount root
-	virtualRootCollisionsLock sync.RWMutex        // guards virtualRootCollisions
-	tracker                   *nodeTracker        // which nodes the kernel holds, and removal of the others
-	invalidateAttr            func(fs.Node) error // tells the kernel that a node's attributes have changed, nil when not served
-	root                      *DirINode           // the root the server walks; the control socket walks the same tree
+	closeOnUnmount            []io.Closer                 // list of opened files (zip archives) to be closed on unmount
+	closeOnUnmountLock        sync.Mutex                  // mutex to protect closeOnUnmount
+	virtualRootCollisions     map[string]bool             // Configured virtual root names that collide with a real backend entry at the mount root
+	virtualRootCollisionsLock sync.RWMutex                // guards virtualRootCollisions
+	tracker                   *nodeTracker                // which nodes the kernel holds, and removal of the others
+	invalidateAttr            func(fs.Node) error         // tells the kernel that a node's attributes have changed, nil when not served
+	invalidateData            func(fs.Node) error         // has it drop the node's pages too, and waits for those in use
+	invalidateEntry           func(fs.Node, string) error // has it look a name up again
+	root                      *DirINode                   // the root the server walks; the control socket walks the same tree
 	rootOnce                  sync.Once
 	drains                    atomic.Uint64 // raised by each drain: no "not found" from before it holds
 	dirMoves                  atomic.Uint64 // raised once a directory has moved: no listing asked for before it is kept
@@ -121,7 +123,9 @@ func (filesystem *FileSystem) Mount(mountPoint string, conf ...fuse.MountOption)
 func (filesystem *FileSystem) Serve(conn *fuse.Conn) error {
 	server := fs.New(conn, nil)
 	filesystem.tracker.start(server.InvalidateEntry)
+	filesystem.invalidateEntry = server.InvalidateEntry
 	filesystem.invalidateAttr = attrInvalidator(server)
+	filesystem.invalidateData = server.InvalidateNodeData
 	return server.Serve(filesystem)
 }
 

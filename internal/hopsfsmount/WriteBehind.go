@@ -242,7 +242,9 @@ func (wb *WriteBehind) enqueue(file *FileINode, size int64) (uint64, error) {
 		wb.mu.Unlock()
 		return 0, err
 	}
-	if e.counted || wb.hasRoom(size) {
+	// A file on the move is queued without room too: this caller may not upload it now, and only the
+	// closes that meet one rename get here.
+	if e.counted || wb.hasRoom(size) || wb.onTheMove(e.path) {
 		gen := wb.queueGen(e, size)
 		wb.mu.Unlock()
 		return gen, nil
@@ -361,13 +363,12 @@ func (wb *WriteBehind) waitUntil(deadline time.Time) {
 	t.Stop()
 }
 
-// Waits until generation gen of file landed, or failed. Used by fsync.
-func (wb *WriteBehind) await(p string, gen uint64) error {
+// Waits until generation gen of e landed, or failed. Used by fsync. A rename may move e meanwhile.
+func (wb *WriteBehind) await(e *wbEntry, gen uint64) error {
 	wb.mu.Lock()
 	defer wb.mu.Unlock()
 	for {
-		e, ok := wb.entries[p]
-		if !ok {
+		if wb.entries[e.path] != e {
 			return nil // landed and released
 		}
 		if e.landed >= gen {
@@ -383,17 +384,17 @@ func (wb *WriteBehind) await(p string, gen uint64) error {
 
 // Fsync of file: queue its dirty content (or retry a failed upload) and wait for it.
 // Caller holds file.dataMutex and releases it before waiting.
-func (wb *WriteBehind) fsyncGen(file *FileINode) (uint64, bool) {
+func (wb *WriteBehind) fsyncGen(file *FileINode) (*wbEntry, uint64) {
 	wb.mu.Lock()
 	defer wb.mu.Unlock()
 	e, ok := wb.entries[file.AbsolutePath()]
 	if !ok {
-		return 0, false
+		return nil, 0
 	}
 	if e.state == wbFailed {
 		wb.retry(e)
 	}
-	return e.staged, true
+	return e, e.staged
 }
 
 // The error of an unresolved path, once (open, stat, write, rename return it); nil otherwise.
@@ -407,18 +408,31 @@ func (wb *WriteBehind) takeError(p string) error {
 	return nil
 }
 
+// nextUpload is the place of the first queued entry that no rename takes along now, -1 for none. The
+// others wait in the queue and hold no worker: the rename may itself wait for an upload. Caller holds wb.mu.
+func (wb *WriteBehind) nextUpload() int {
+	for i, e := range wb.queue {
+		if !wb.onTheMove(e.path) {
+			return i
+		}
+	}
+	return -1
+}
+
 func (wb *WriteBehind) worker() {
 	for {
 		wb.mu.Lock()
-		for len(wb.queue) == 0 && !wb.closed {
+		next := wb.nextUpload()
+		for next < 0 && !wb.closed {
 			wb.cond.Wait()
+			next = wb.nextUpload()
 		}
 		if wb.closed {
 			wb.mu.Unlock()
 			return
 		}
-		e := wb.queue[0]
-		wb.queue = wb.queue[1:]
+		e := wb.queue[next]
+		wb.queue = append(wb.queue[:next], wb.queue[next+1:]...)
 		if e.state != wbQueued || wb.entries[e.path] != e {
 			wb.mu.Unlock()
 			continue
@@ -517,40 +531,55 @@ func (wb *WriteBehind) releaseIfClean(file *FileINode, e *wbEntry) {
 	}
 }
 
-// How often an upload writes its temp at most, when it is gone before its rename or its folder moved.
+// How often an upload writes its temp at most, when it is gone before its rename.
 const wbTempWrites = 3
 
 var errTempGone = errors.New("the hidden upload file is gone")
 
 // Writes the staged content to the temp, reads its tuple, and publishes it. Returns the new
-// base, or the conflict file our bytes went to, or the error. A rename of the file or a folder above it
-// may run meanwhile: then the content goes to the path the file has now.
+// base, or the conflict file our bytes went to, or the error. No rename through this mount takes the path
+// away meanwhile: see moving.
 func (wb *WriteBehind) publish(e *wbEntry, p string, base *Attrs, gen uint64) (Attrs, string, error) {
 	for write := 1; ; write++ {
 		tuple, conflict, err := wb.publishOnce(e, p, base, gen)
 		if !errors.Is(err, errTempGone) || write == wbTempWrites {
 			return tuple, conflict, err
 		}
-		now, known := wb.pathAfterMoves(e)
-		if !known {
-			return Attrs{}, "", fmt.Errorf("%w, and a rename of %s has not ended", err, now)
-		}
-		logger.Warn("Write-behind upload: the hidden file is gone, it is written again", logger.Fields{Operation: Flush, Path: p, To: now})
-		p = now
+		logger.Warn("Write-behind upload: the hidden file is gone, it is written again", logger.Fields{Operation: Flush, Path: p})
 	}
 }
 
-// moving marks the path as one whose rename is on its way to HopsFS, until the returned function runs.
-func (wb *WriteBehind) moving(p string) (ended func()) {
+// moving waits for the uploads of p, a file or a folder and what is below it, and marks p as on the move
+// in the same step: an upload queued later starts once the returned function has run, at the new path.
+func (wb *WriteBehind) moving(p string) (ended func(), err error) {
+	deadline := time.Now().Add(WriteBehindWait)
 	wb.mu.Lock()
 	defer wb.mu.Unlock()
+	for busy := true; busy; {
+		busy = false
+		for ep, e := range wb.entries {
+			if !inScope(ep, p) {
+				continue
+			}
+			if e.unresolved() {
+				return nil, syscall.EIO
+			}
+			busy = busy || e.state == wbQueued || e.state == wbUploading
+		}
+		if busy {
+			if time.Now().After(deadline) {
+				return nil, syscall.EBUSY
+			}
+			wb.waitUntil(deadline)
+		}
+	}
 	wb.moves[p] = true
 	return func() {
 		wb.mu.Lock()
 		defer wb.mu.Unlock()
 		delete(wb.moves, p)
 		wb.cond.Broadcast()
-	}
+	}, nil
 }
 
 // onTheMove: a rename that takes p along is on its way. Caller holds wb.mu.
@@ -561,21 +590,6 @@ func (wb *WriteBehind) onTheMove(p string) bool {
 		}
 	}
 	return false
-}
-
-// pathAfterMoves returns the path of e once no rename that takes it along is on its way, and false when
-// one still is after WriteBehindWait. A rename takes no lock of e's file once it is marked.
-func (wb *WriteBehind) pathAfterMoves(e *wbEntry) (string, bool) {
-	deadline := time.Now().Add(WriteBehindWait)
-	wb.mu.Lock()
-	defer wb.mu.Unlock()
-	for wb.onTheMove(e.path) {
-		if time.Now().After(deadline) {
-			return e.path, false
-		}
-		wb.waitUntil(deadline)
-	}
-	return e.path, true
 }
 
 func (wb *WriteBehind) publishOnce(e *wbEntry, p string, base *Attrs, gen uint64) (Attrs, string, error) {
@@ -597,27 +611,9 @@ func (wb *WriteBehind) publishOnce(e *wbEntry, p string, base *Attrs, gen uint64
 		if err == nil {
 			break
 		}
-		wb.mu.Lock()
-		moved := e.path != p || err == syscall.ENOENT && wb.onTheMove(p)
-		wb.mu.Unlock()
-		if moved {
-			return Attrs{}, "", errTempGone
-		}
 		if err == errTempGone || IsSuccessOrNonRetriableError(err) || !op.ShouldRetry("write-behind upload of %s: %s", p, err) {
 			return Attrs{}, "", err
 		}
-	}
-	wb.mu.Lock()
-	moved := e.path != p
-	wb.mu.Unlock()
-	if moved {
-		// The temp may stand in a new folder that took the old path.
-		if current, err := wb.fs.getDFSConnector().Stat(temp); err == nil && sameVersion(current, tuple) {
-			if err := wb.fs.getDFSConnector().Remove(temp); err != nil {
-				logger.Warn("Write-behind upload: a hidden file stays at the path before a rename", logger.Fields{Operation: Flush, Path: temp, Error: err})
-			}
-		}
-		return Attrs{}, "", errTempGone
 	}
 
 	// Each call asks the pool: a connector kept for several calls would queue them on itself
@@ -900,10 +896,12 @@ func (wb *WriteBehind) settle(prefix string) error {
 	return nil
 }
 
-// Moves entries of oldPath (a file, or a directory and everything below it) to newPath.
-func (wb *WriteBehind) renamed(oldPath, newPath string) {
+// Moves entries of oldPath (a file, or a directory and everything below it) to newPath. moveNode gives the
+// node its new path in the same step: a close finds its entry by the node's path.
+func (wb *WriteBehind) renamed(oldPath, newPath string, moveNode func()) {
 	wb.mu.Lock()
 	defer wb.mu.Unlock()
+	moveNode()
 	for p, e := range wb.entries {
 		if inScope(p, oldPath) {
 			np := newPath + strings.TrimPrefix(p, oldPath)

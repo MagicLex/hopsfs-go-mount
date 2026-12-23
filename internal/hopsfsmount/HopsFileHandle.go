@@ -133,7 +133,17 @@ func (fh *FileHandle) Write(ctx context.Context, req *fuse.WriteRequest, resp *f
 		}
 	}
 
-	nw, err := fh.File.fileProxy.WriteAt(req.Data, req.Offset)
+	offset := req.Offset
+	if lrwfp, ok := fh.File.fileProxy.(*LocalRWFileProxy); ok && req.FileFlags&fuse.OpenAppend != 0 && req.Flags&fuse.WriteCache == 0 {
+		// The kernel puts an append at the end it knows, which another client may have moved.
+		info, err := lrwfp.localFile.Stat()
+		if err != nil {
+			logger.Error("Failed to find the end of the staging file", fh.logInfo(logger.Fields{Operation: Write, Error: err}))
+			return err
+		}
+		offset = info.Size()
+	}
+	nw, err := fh.File.fileProxy.WriteAt(req.Data, offset)
 	resp.Size = nw
 	fh.totalBytesWritten += int64(nw)
 	if err != nil {
@@ -141,11 +151,17 @@ func (fh *FileHandle) Write(ctx context.Context, req *fuse.WriteRequest, resp *f
 		return err
 	}
 
+	if offset != req.Offset && EnablePageCache && fh.File.FileSystem.invalidateData != nil {
+		// The kernel has these bytes in its page at the end it knew. It holds that page until this
+		// request is answered, so the pages go after it.
+		go fh.File.FileSystem.invalidateData(fh.File)
+	}
+
 	// Mark file as dirty (protected by dataMutex we're holding)
 	fh.File.markDirty()
 	fh.owed = true
 
-	logger.Trace("Write data to staging file", fh.logInfo(logger.Fields{Operation: Write, Bytes: nw, ReqOffset: req.Offset}))
+	logger.Trace("Write data to staging file", fh.logInfo(logger.Fields{Operation: Write, Bytes: nw, ReqOffset: offset}))
 	return nil
 }
 
@@ -195,6 +211,13 @@ func (fh *FileHandle) Fsync(ctx context.Context, req *fuse.FsyncRequest) error {
 func (fh *FileHandle) Release(_ context.Context, _ *fuse.ReleaseRequest) error {
 	fh.File.lockData()
 	defer fh.File.unlockData()
+
+	if fh.File.FileSystem.WB != nil && fh.File.isDirty && fh.File.countActiveHandles() == 1 {
+		// A program that closed the file and still had it mapped wrote after its last FLUSH.
+		if err := fh.File.flushToDFS(Close); err != nil {
+			logger.Error("Failed to queue what a map wrote after the close", fh.logInfo(logger.Fields{Operation: Close, Error: err}))
+		}
+	}
 
 	//close the file handle if it is the last handle
 	fh.File.InvalidateMetadataCache()

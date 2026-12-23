@@ -146,7 +146,12 @@ func (dir *baseDirNode) addOrUpdateChild(parent Pather, name string, attrs Attrs
 			}
 		case *FileINode:
 			if !isDir && !n.is(nodeDead) {
-				n.setAttrs(attrs)
+				if n.holdsAnother(attrs.Inode) {
+					// attrs can be older than the open, so the file's own next stat decides.
+					n.InvalidateMetadataCache()
+				} else {
+					n.setAttrs(attrs)
+				}
 				return node
 			}
 		}
@@ -315,6 +320,10 @@ func refreshAttrsFromParent(cache *attrCache, self fs.Node, operation string) er
 		if wb := dir.FileSystem.WB; wb != nil && wb.pendingUnder(backendPath) {
 			return err
 		}
+		if file, ok := self.(*FileINode); ok && err == syscall.ENOENT && file.proxyInode.Load() != 0 {
+			file.outlivesItsName(dir.FileSystem.Clock.Now().Add(CacheAttrsTimeDuration))
+			return nil
+		}
 		// A rename of self can have filed another node under name since,
 		// which this answer is not about.
 		dir.nameChanged(name)
@@ -326,6 +335,10 @@ func refreshAttrsFromParent(cache *attrCache, self fs.Node, operation string) er
 		return err
 	}
 	dir.nameChanged(name)
+	if file, ok := self.(*FileINode); ok && file.holdsAnother(a.Inode) {
+		file.outlivesItsName(a.Expires)
+		return nil
+	}
 	if a.Mode.IsDir() != cache.attrs().Mode.IsDir() {
 		dir.removeChildIfSame(name, self)
 	}
