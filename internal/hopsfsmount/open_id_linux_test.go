@@ -32,6 +32,19 @@ import (
 type hookedAccessor struct {
 	HdfsAccessor
 	beforeOpen, afterRename atomic.Pointer[func()]
+	onCheck                 atomic.Pointer[func(p string, answered bool)] // around each access check
+}
+
+func (h *hookedAccessor) CheckAccess(p string, mode os.FileMode) error {
+	hook := h.onCheck.Load()
+	if hook != nil {
+		(*hook)(p, false)
+	}
+	err := h.HdfsAccessor.CheckAccess(p, mode)
+	if hook != nil {
+		(*hook)(p, true)
+	}
+	return err
 }
 
 func (h *hookedAccessor) Rename2(oldPath, newPath string, options hdfs.RenameOptions) error {
