@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"strings"
 	"sync"
 	"syscall"
@@ -446,6 +447,50 @@ func openTellsTheSize(t *testing.T, e *wbEnv, change string, size int) {
 	rest, err := io.ReadAll(f)
 	require.NoError(t, err)
 	assert.Empty(t, rest, "bytes behind the size")
+}
+
+// A program holds a file that has a local copy. Another client saves the file with the same size, and a
+// listing gives the node that version while the copy is still of the old one. After the program closed
+// it, the next open gets the new file, and an append goes behind it.
+func TestALocalCopyIsKeptAsTheVersionItIsOf(t *testing.T) {
+	for _, list := range [][]string{nil, {"ls"}, {"ls", "-l"}} {
+		for _, read := range []bool{true, false} {
+			t.Run(fmt.Sprintf("list=%v read=%v", list, read), func(t *testing.T) {
+				withStagingCopies(t, false, func(t *testing.T, e *wbEnv) {
+					want := strings.Repeat("s", 4096)
+					e.writeRemote("f", strings.Repeat("o", len(want)))
+					f, err := os.Open(e.local("f"))
+					require.NoError(t, err)
+					defer f.Close()
+					e.writeRemote("g", want)
+					require.NoError(t, e.ext.Rename(e.remote("g"), e.remote("f")))
+					if list != nil {
+						require.NoError(t, exec.Command(list[0], append(list[1:], e.local(""))...).Run())
+					}
+					require.NoError(t, f.Close())
+					node, err := e.fs.fileNode(e.remote("f"))
+					require.NoError(t, err)
+					require.Eventually(t, func() bool { // the kernel releases the handle after the close returned
+						return !node.inUse()
+					}, 5*time.Second, time.Millisecond)
+					if read {
+						b, err := os.ReadFile(e.local("f"))
+						require.NoError(t, err)
+						assert.True(t, want == string(b), "a read gives %d bytes, first %.8q", len(b), b)
+					}
+					a, err := os.OpenFile(e.local("f"), os.O_APPEND|os.O_WRONLY, 0)
+					require.NoError(t, err)
+					defer a.Close()
+					_, err = a.WriteString("row")
+					require.NoError(t, err)
+					require.NoError(t, a.Close())
+					e.landed()
+					got := e.readRemote("f")
+					assert.True(t, want+"row" == got, "after an append HopsFS has %d bytes, first %.8q", len(got), got)
+				})
+			})
+		}
+	}
 }
 
 func TestAFirstUseAfterTheNameIsAnotherFiles(t *testing.T) {

@@ -56,7 +56,7 @@ type FileINode struct {
 	dataMutex        sync.Mutex    // mutex for all I/O operations (read/write/truncate/flush) and isDirty flag
 	isDirty          bool          // tracks if file has unflushed writes (protected by dataMutex)
 	pendingDFSWriter HdfsWriter    // Writer from initial create, reused on first flush to avoid redundant Remove+Recreate
-	loadedBase       *Attrs        // write-behind: HopsFS status the staged content was loaded from; set while loading (no writer yet), then under dataMutex
+	loadedBase       *Attrs        // HopsFS status the staged content was loaded from, or landed as; set while loading (no writer yet), then under dataMutex
 	trackedNode
 
 	// The file's name was deleted, or given to another file by a rename, through this mount. What
@@ -230,12 +230,13 @@ func (file *FileINode) closeStaging() {
 	}
 	if file.fileProxy != nil { // if not already closed
 		cached := false
-		// If caching is enabled and this is a LocalRWFileProxy, add to cache
-		if lrwfp, ok := file.fileProxy.(*LocalRWFileProxy); ok && StagingCache != nil && !file.unlinked.Load() {
+		// If caching is enabled and this is a LocalRWFileProxy, add to cache, as the version that the copy
+		// is of. The node may have a later one by now: a listing gives it what another client saved.
+		if lrwfp, ok := file.fileProxy.(*LocalRWFileProxy); ok && StagingCache != nil && !file.unlinked.Load() && !file.isDirty && file.loadedBase != nil {
 			stat, statErr := lrwfp.localFile.Stat()
 			localPath := lrwfp.localFile.Name()
 			if statErr == nil && localPath != "" {
-				StagingCache.Put(file.AbsolutePath(), lrwfp.localFile, stat.Size(), file.attrs().Mtime)
+				StagingCache.Put(file.AbsolutePath(), lrwfp.localFile, stat.Size(), file.loadedBase.Mtime, file.loadedBase.Inode)
 				cached = true
 			}
 		}
@@ -488,6 +489,7 @@ func (file *FileINode) flushAttempt(operation string) error {
 
 	// Stat the file to get the server-assigned mtime after upload
 	// This is needed for cache validation on subsequent reads
+	file.loadedBase = nil
 	if StagingCache != nil {
 		upstreamInfo, err := file.FileSystem.getDFSConnector().Stat(file.AbsolutePath())
 		if err != nil {
@@ -498,6 +500,7 @@ func (file *FileINode) flushAttempt(operation string) error {
 				attrs.Size = upstreamInfo.Size
 				attrs.Inode = upstreamInfo.Inode
 			})
+			file.loadedBase = &upstreamInfo
 		}
 	}
 
@@ -799,7 +802,7 @@ func (file *FileINode) createStagingFile(operation string, existsInDFS bool, ino
 			if err := sameFile(inode, upstreamInfo.Inode); err != nil {
 				return nil, err
 			}
-			if localFile, ok := StagingCache.Get(absPath, int64(upstreamInfo.Size), upstreamInfo.Mtime); ok {
+			if localFile, ok := StagingCache.Get(absPath, int64(upstreamInfo.Size), upstreamInfo.Mtime, upstreamInfo.Inode); ok {
 				logger.Debug("Using cached staging file", file.logInfo(logger.Fields{Operation: operation}))
 				file.loadedBase = &upstreamInfo
 				return localFile, nil
