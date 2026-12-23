@@ -4,6 +4,7 @@
 package hopsfsmount
 
 import (
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -109,9 +110,11 @@ func NewWriteBehind(fs *FileSystem) *WriteBehind {
 	return wb
 }
 
-// The hidden temp an upload of name goes to; one per path and mount, reused after a crash.
+// The hidden temp an upload of name goes to; one per path and mount, reused after a crash. It has a hash
+// of the name, since the name itself may be as long as HopsFS takes.
 func wbTempName(name string) string {
-	return "." + name + ".hopsfs-" + WriteBehindTempTag
+	sum := sha256.Sum256([]byte(name))
+	return fmt.Sprintf(".hopsfs-%x-%s", sum[:12], WriteBehindTempTag)
 }
 
 // A temp of any mount: listings hide them.
@@ -525,6 +528,7 @@ func (wb *WriteBehind) publish(file *FileINode, p string, base *Attrs, gen uint6
 		return Attrs{}, "", fmt.Errorf("no staged copy of %s", p)
 	}
 	temp := path.Join(path.Dir(p), wbTempName(path.Base(p)))
+	logger.Info("Write-behind upload", logger.Fields{Operation: Flush, Path: p, To: temp})
 
 	var tuple Attrs
 	op := wb.fs.RetryPolicy.StartOperation()
@@ -570,7 +574,8 @@ func (wb *WriteBehind) publish(file *FileINode, p string, base *Attrs, gen uint6
 }
 
 func (wb *WriteBehind) toConflict(file *FileINode, p, temp string, tuple Attrs, gen uint64) (Attrs, string, error) {
-	conflict := fmt.Sprintf("%s.conflict-%s-%d", p, wb.fs.Clock.Now().UTC().Format("20060102T150405.000Z"), gen)
+	suffix := fmt.Sprintf(".conflict-%s-%d", wb.fs.Clock.Now().UTC().Format("20060102T150405.000Z"), gen)
+	conflict := path.Join(path.Dir(p), nameWithSuffix(path.Base(p), suffix))
 	err := wb.fs.getDFSConnector().Rename2(temp, conflict, hdfs.RENAME_NOREPLACE)
 	file.conflictFileMade(conflict)
 	if err != nil {

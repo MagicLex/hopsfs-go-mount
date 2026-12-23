@@ -103,7 +103,7 @@ func ParseArgsAndInitLogger(retryPolicy *RetryPolicy) {
 	flag.IntVar(&WriteBehindMaxFiles, "writeBehindMaxFiles", 1024, "write-behind: files queued, uploading or failed at most; past it a close uploads its file itself")
 	flag.Int64Var(&WriteBehindMaxBytes, "writeBehindMaxBytes", 256*1024*1024, "write-behind: staged bytes queued, uploading or failed at most; past it a close uploads its file itself")
 	flag.DurationVar(&WriteBehindWait, "writeBehindWait", 30*time.Second, "write-behind: how long a rename, unlink or attribute change waits for room in the queue or for the path's pending uploads before it fails with EBUSY")
-	flag.StringVar(&WriteBehindTempTag, "writeBehindTempTag", "", "write-behind: tag of this mount's upload temps (.<name>.hopsfs-<tag>); default the host name")
+	flag.StringVar(&WriteBehindTempTag, "writeBehindTempTag", "", "write-behind: tag of this mount's upload temps (.hopsfs-<hash of the name>-<tag>); default the host name")
 	flag.StringVar(&ControlSocket, "controlSocket", "", "unix socket for drain, stop and discard (write-behind)")
 	flag.DurationVar(&StopDrainTimeout, "stopDrainTimeout", 20*time.Second, "write-behind: how long a stop (SIGTERM, or stop on the control socket) waits for uploads")
 	flag.StringVar(&ForceOverrideUsername, "hopsFSUserName", "", "HopsFS username")
