@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -169,5 +170,24 @@ func TestAReaderKeepsItsFileWhileAnotherTakesTheName(t *testing.T) {
 			b, err := os.ReadFile(e.local("f"))
 			return err == nil && string(b) == strings.Repeat("b", 101_000)
 		}, 5*CacheAttrsTimeDuration, CacheAttrsTimeDuration/3)
+	})
+}
+
+// The queue is full, so the close uploads by itself, and says no: another client changed the file. The release
+// that follows does not try again, which would make a second conflict file.
+func TestARefusedCloseIsNotTriedAgain(t *testing.T) {
+	setForTest(t, &WriteBehindMaxFiles, 0)
+	withPageCache(t, func(e *wbEnv) {
+		e.writeExternal("f", "one")
+		f, err := os.OpenFile(e.local("f"), os.O_RDWR, 0)
+		require.NoError(t, err)
+		_, err = f.WriteAt([]byte("ours"), 0)
+		require.NoError(t, err)
+		e.writeExternal("f", "theirs")
+		assert.ErrorIs(t, f.Close(), syscall.EIO)
+		time.Sleep(time.Second) // the release comes after the close has returned
+		assert.Equal(t, "theirs", e.readRemote("f"))
+		assert.Len(t, e.conflictFiles("f"), 1)
+		assert.Len(t, e.drain(), 1, "a drain names the file")
 	})
 }

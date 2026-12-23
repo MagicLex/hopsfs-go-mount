@@ -27,17 +27,52 @@ import (
 )
 
 // hookedAccessor runs beforeOpen once, right before the next open on HopsFS: the mount has
-// already chosen the path.
+// already chosen the path. It runs afterRename once, when HopsFS has made a rename and the mount
+// does not know it yet, and afterList once, when HopsFS has answered a listing and the mount has not
+// used the answer yet. It runs afterOpen once, right after an open, and beforeStat once in place of
+// the next status: an error of it is the answer. stats counts the calls for a status.
 type hookedAccessor struct {
 	HdfsAccessor
-	beforeOpen atomic.Pointer[func()]
+	beforeOpen, afterOpen, afterRename, afterList atomic.Pointer[func()]
+	beforeStat                                    atomic.Pointer[func() error]
+	stats                                         atomic.Int32
+}
+
+func (h *hookedAccessor) Stat(p string) (Attrs, error) {
+	h.stats.Add(1)
+	if hook := h.beforeStat.Swap(nil); hook != nil {
+		if err := (*hook)(); err != nil {
+			return Attrs{}, err
+		}
+	}
+	return h.HdfsAccessor.Stat(p)
+}
+
+func (h *hookedAccessor) ReadDir(p string) ([]Attrs, error) {
+	list, err := h.HdfsAccessor.ReadDir(p)
+	if hook := h.afterList.Swap(nil); hook != nil && err == nil {
+		(*hook)()
+	}
+	return list, err
+}
+
+func (h *hookedAccessor) Rename2(oldPath, newPath string, options hdfs.RenameOptions) error {
+	err := h.HdfsAccessor.Rename2(oldPath, newPath, options)
+	if hook := h.afterRename.Swap(nil); hook != nil && err == nil {
+		(*hook)()
+	}
+	return err
 }
 
 func (h *hookedAccessor) OpenRead(p string) (ReadSeekCloser, error) {
 	if hook := h.beforeOpen.Swap(nil); hook != nil {
 		(*hook)()
 	}
-	return h.HdfsAccessor.OpenRead(p)
+	reader, err := h.HdfsAccessor.OpenRead(p)
+	if hook := h.afterOpen.Swap(nil); hook != nil && err == nil {
+		(*hook)()
+	}
+	return reader, err
 }
 
 type nodeEnv struct {

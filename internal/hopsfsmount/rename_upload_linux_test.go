@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -165,5 +166,26 @@ func TestAnUploadThatWaitsForARenameHoldsNoWorker(t *testing.T) {
 		assert.Less(t, time.Since(start), 10*time.Second)
 		require.Empty(t, e.drain())
 		assert.Equal(t, map[string]string{"g": "NEW"}, e.onHopsFS())
+	})
+}
+
+// An app writes a file below the folder without an end: here its upload does not end. "mv D E" gives up after
+// WriteBehindWait, changes nothing, and works once the uploads have ended.
+func TestARenameGivesUpWhileUploadsBelowItGoOn(t *testing.T) {
+	setForTest(t, &WriteBehindWait, time.Second)
+	withOwnTag(t, func(e *wbEnv) {
+		require.NoError(t, os.Mkdir(e.local("D"), 0755))
+		reached, release := e.hold("before-publish", "D/f")
+		e.writeLocal("D/f", "one")
+		waitFor(t, reached)
+		start := time.Now()
+		assert.ErrorIs(t, os.Rename(e.local("D"), e.local("E")), syscall.EBUSY)
+		assert.Less(t, time.Since(start), 5*time.Second)
+		release()
+		require.Empty(t, e.drain())
+		e.writeLocal("D/f", "two")
+		require.NoError(t, os.Rename(e.local("D"), e.local("E")))
+		require.Empty(t, e.drain())
+		assert.Equal(t, "two", e.readRemote("E/f"))
 	})
 }
