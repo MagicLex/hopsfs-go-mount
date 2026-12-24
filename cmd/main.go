@@ -14,6 +14,7 @@ import (
 	"syscall"
 
 	_ "bazil.org/fuse/fs/fstestutil"
+	"github.com/colinmarc/hdfs/v2"
 	"hopsworks.ai/hopsfsmount/internal/hopsfsmount"
 	"hopsworks.ai/hopsfsmount/internal/hopsfsmount/logger"
 )
@@ -44,8 +45,9 @@ func main() {
 		ClientKey:         hopsfsmount.ClientKey,
 	}
 
+	streamsAside := hdfs.NewStreamsAside(hopsfsmount.StreamsAside)
 	newConnector := func() (hopsfsmount.HdfsAccessor, error) {
-		hdfsAccessor, err := hopsfsmount.NewHdfsAccessor(hopsRpcAddress, hopsfsmount.WallClock{}, tlsConfig)
+		hdfsAccessor, err := hopsfsmount.NewHdfsAccessorWithStreams(hopsRpcAddress, hopsfsmount.WallClock{}, tlsConfig, streamsAside)
 		if err != nil {
 			return nil, err
 		}

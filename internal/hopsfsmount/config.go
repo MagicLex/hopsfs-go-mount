@@ -34,6 +34,7 @@ var DelaySyncUntilClose bool = true
 var Tls bool = false
 var Connectors int
 var ExtraConnectors int
+var StreamsAside int
 var Version bool = false
 var ForceOverrideUsername string = ""
 var ForceOverrideGroupname string = ""
@@ -95,6 +96,7 @@ func ParseArgsAndInitLogger(retryPolicy *RetryPolicy) {
 	flag.StringVar(&LogFile, "logFile", "", "Log file path. By default the log is written to console")
 	flag.IntVar(&Connectors, "numConnections", 1, "Number of connections with the namenode")
 	flag.IntVar(&ExtraConnectors, "numExtraConnections", 20, "Connections added on demand, on top of numConnections, while every connection is busy; a request under a subtree operation keeps its connection busy for as long as the operation runs. An added connection stays open until the mount exits. 0 disables")
+	flag.IntVar(&StreamsAside, "streamsAside", 0, "Datanode connections kept open, over all files, for places of a file that a program comes back to within 5 seconds. For programs that read one file at several places in turn. 0 keeps none: a read at another place closes the connection and opens a new one")
 	flag.DurationVar(&NameNodeDialTimeout, "namenodeDialTimeout", 30*time.Second, "Time limit for establishing a connection to the namenode, including the TLS handshake. Negative disables the limit")
 	flag.DurationVar(&NameNodeTCPUserTimeout, "namenodeTcpUserTimeout", 30*time.Second, "TCP_USER_TIMEOUT for namenode connections: how long sent data may stay unacknowledged before the connection is declared dead. Negative disables it")
 	flag.DurationVar(&NameNodeRetryBudget, "namenodeRetryBudget", -1, "Time one namenode call may spend in the client's own waits on a RetriableException (a subtree lock, a namenode not started). Negative keeps the client's retry counts; 0 returns the refusal at once, to the mount's retry policy (-retryMaxAttempts, -retryTimeLimit)")

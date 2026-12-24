@@ -58,25 +58,33 @@ type TLSConfig struct {
 }
 
 type HdfsAccessorImpl struct {
-	Clock               Clock        // interface to get wall clock time
-	NameNodeAddresses   []string     // array of Address:port string for the name nodes
-	MetadataClient      *hdfs.Client // HDFS client used for metadata operations
-	MetadataClientMutex sync.Mutex   // Serializing all metadata operations for simplicity (for now), TODO: allow N concurrent operations
-	TLSConfig           TLSConfig    // enable/disable using tls
-	reserved            bool         // a TryReserve no call has taken up yet; guarded by MetadataClientMutex
-	reservedAt          time.Time    // when that TryReserve was
+	Clock               Clock              // interface to get wall clock time
+	NameNodeAddresses   []string           // array of Address:port string for the name nodes
+	MetadataClient      *hdfs.Client       // HDFS client used for metadata operations
+	MetadataClientMutex sync.Mutex         // Serializing all metadata operations for simplicity (for now), TODO: allow N concurrent operations
+	TLSConfig           TLSConfig          // enable/disable using tls
+	reserved            bool               // a TryReserve no call has taken up yet; guarded by MetadataClientMutex
+	reservedAt          time.Time          // when that TryReserve was
+	streamsAside        *hdfs.StreamsAside // the mount's, shared by all of its clients; nil keeps none
 }
 
 var _ HdfsAccessor = (*HdfsAccessorImpl)(nil) // ensure hdfsAccessorImpl implements HdfsAccessor
 
 // Creates an instance of HdfsAccessor
 func NewHdfsAccessor(nameNodeAddresses string, clock Clock, tlsConfig TLSConfig) (HdfsAccessor, error) {
+	return NewHdfsAccessorWithStreams(nameNodeAddresses, clock, tlsConfig, nil)
+}
+
+// NewHdfsAccessorWithStreams is NewHdfsAccessor for a mount whose clients share streamsAside
+// (-streamsAside).
+func NewHdfsAccessorWithStreams(nameNodeAddresses string, clock Clock, tlsConfig TLSConfig, streamsAside *hdfs.StreamsAside) (HdfsAccessor, error) {
 	nns := strings.Split(nameNodeAddresses, ",")
 
 	hdfsAccessorImpl := &HdfsAccessorImpl{
 		NameNodeAddresses: nns,
 		Clock:             clock,
 		TLSConfig:         tlsConfig,
+		streamsAside:      streamsAside,
 	}
 	return hdfsAccessorImpl, nil
 }
@@ -124,6 +132,7 @@ func (dfs *HdfsAccessorImpl) connectToNameNodeImpl() (*hdfs.Client, error) {
 		NamenodeDialTimeout:    NameNodeDialTimeout,
 		NamenodeTCPUserTimeout: NameNodeTCPUserTimeout,
 		NamenodeRetryBudget:    clientRetryBudget(NameNodeRetryBudget),
+		StreamsAside:           dfs.streamsAside,
 	}
 
 	if dfs.TLSConfig.TLS {

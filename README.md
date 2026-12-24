@@ -93,6 +93,8 @@ Options:
         Max file size in bytes to cache locally (default: 256MB)
   -stagingCacheStatsReportingInterval duration
         Interval for cache hit ratio reporting (0 to disable, e.g., 1m for every minute)
+  -streamsAside int
+        Datanode connections kept open, over all files, for places of a file that a program comes back to within 5 seconds. For programs that read one file at several places in turn. 0 keeps none: a read at another place closes the connection and opens a new one
   -tls
         Enables tls connections
   -umask string
