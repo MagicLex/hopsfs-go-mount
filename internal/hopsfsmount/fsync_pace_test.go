@@ -82,3 +82,13 @@ func TestNoPaceNoWait(t *testing.T) {
 		assert.Zero(t, p.take(time.Unix(1000, 0), 500*mb))
 	}
 }
+
+// The counts of a minute are one line, and the next minute begins at nothing.
+func TestTheCountsOfAMinute(t *testing.T) {
+	p, now := &fsyncPace{}, time.Unix(1000, 0)
+	p.add(now, fsyncCount{saves: 1, sent: 10, again: 4, longest: time.Second})
+	p.add(now.Add(30*time.Second), fsyncCount{failed: 1, joins: 2, longest: 3 * time.Second})
+	assert.Equal(t, fsyncCount{since: now, calls: 2, saves: 1, failed: 1, sent: 10, again: 4, joins: 2, longest: 3 * time.Second}, p.count)
+	p.add(now.Add(time.Minute), fsyncCount{})
+	assert.Zero(t, p.count, "the line is written")
+}

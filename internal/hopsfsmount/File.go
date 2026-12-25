@@ -655,10 +655,20 @@ func (file *FileINode) Fsync(ctx context.Context, req *fuse.FsyncRequest) error 
 	}
 
 	logger.Info("Fsync file", file.logInfo(logger.Fields{Operation: Fsync}))
-	file.waitForFsync(ctx)
+	one := fsyncCount{longest: file.waitForFsync(ctx)}
 	file.lockData()
 	defer file.unlockData()
+	if file.isDirty {
+		one.saves, one.sent, one.again = 1, file.sizeToSave(), file.again
+	}
 	err := file.flushToDFS(Fsync)
+	if err != nil {
+		one.failed = 1
+	}
+	if one.saves > 0 {
+		one.joins = file.joins
+	}
+	file.FileSystem.fsyncPace.add(file.FileSystem.Clock.Now(), one)
 	if err == nil && file.conflictPath != "" {
 		err = syscall.ESTALE // as tellWriter: the kernel does not say which handle asks
 	}
