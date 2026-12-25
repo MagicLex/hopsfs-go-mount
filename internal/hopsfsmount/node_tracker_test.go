@@ -393,9 +393,10 @@ func TestAttrRefreshAfterAFailedOneLeavesTheNameFree(t *testing.T) {
 		name string
 		node fs.Node
 		mode os.FileMode
-	}{{"f", file, 0644}, {"d", dir, os.ModeDir | 0755}} {
+		gone error
+	}{{"f", file, 0644, syscall.ESTALE}, {"d", dir, os.ModeDir | 0755, syscall.ENOENT}} {
 		hdfsAccessor.EXPECT().Stat("/"+c.name).Return(Attrs{}, syscall.ENOENT)
-		assert.Equal(t, syscall.ENOENT, c.node.Attr(nil, &fuse.Attr{}))
+		assert.Equal(t, c.gone, c.node.Attr(nil, &fuse.Attr{}))
 		// Another client created the path again.
 		hdfsAccessor.EXPECT().Stat("/"+c.name).Return(Attrs{Inode: 30, Name: c.name, Mode: c.mode, Expires: expired}, nil).Times(2)
 		assert.Nil(t, c.node.Attr(nil, &fuse.Attr{}))
