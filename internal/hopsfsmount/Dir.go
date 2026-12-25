@@ -292,6 +292,9 @@ func (dir *DirINode) Create(ctx context.Context, req *fuse.CreateRequest, resp *
 			return nil, nil, err
 		}
 	}
+	if err := dir.FileSystem.checkQuotaForCreate(targetPath); err != nil {
+		return nil, nil, err
+	}
 	req.Mode = ComputePermissions(req.Mode)
 	logger.Info("Creating a new file", logger.Fields{Operation: Create, Path: targetPath, Mode: req.Mode, Flags: req.Flags})
 
@@ -434,6 +437,7 @@ func (dir *DirINode) Remove(ctx context.Context, req *fuse.RemoveRequest) error 
 	}
 	if err == nil {
 		dir.entriesChanged.Store(true)
+		dir.FileSystem.quota.freed(dir.FileSystem.Clock.Now())
 		if file != nil {
 			file.unlink(targetPath, locked)
 		}
@@ -641,6 +645,7 @@ func (srcParent *DirINode) renameInt(operationName, oldName, newName string, dst
 	dstDir.entriesChanged.Store(true)
 	if replaced != nil {
 		replaced.unlink(newPath, replacedLocked)
+		srcParent.FileSystem.quota.freed(srcParent.FileSystem.Clock.Now())
 	}
 
 	if StagingCache != nil {

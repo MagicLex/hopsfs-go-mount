@@ -38,6 +38,7 @@ type FileSystem struct {
 	Clock               Clock                    // interface to get wall clock time
 	FsInfo              FsInfo                   // Usage of HDFS, including capacity, remaining, used sizes.
 	WB                  *WriteBehind             // Write-behind uploads; nil when off
+	quota               quotaCache               // of the mounted project
 
 	closeOnUnmount            []io.Closer         // list of opened files (zip archives) to be closed on unmount
 	closeOnUnmountLock        sync.Mutex          // mutex to protect closeOnUnmount
@@ -245,6 +246,17 @@ func (filesystem *FileSystem) Statfs(ctx context.Context, req *fuse.StatfsReques
 	resp.Bfree = fsInfo.remaining / uint64(resp.Bsize)
 	resp.Bavail = resp.Bfree
 	resp.Blocks = fsInfo.capacity / uint64(resp.Bsize)
+	q := filesystem.dirQuota()
+	if q.SpaceQuota >= 0 {
+		left := min(uint64(q.left()), fsInfo.remaining)
+		resp.Blocks = uint64(q.SpaceQuota) / uint64(resp.Bsize)
+		resp.Bfree = left / uint64(resp.Bsize)
+		resp.Bavail = resp.Bfree
+	}
+	if q.NameQuota >= 0 {
+		resp.Files = uint64(q.NameQuota)
+		resp.Ffree = uint64(max(q.NameQuota-q.Names, 0))
+	}
 	return nil
 }
 

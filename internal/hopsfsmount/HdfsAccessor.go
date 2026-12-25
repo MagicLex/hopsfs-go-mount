@@ -34,6 +34,7 @@ type HdfsAccessor interface {
 	ReadDir(path string) ([]Attrs, error)                                 // Enumerates HDFS directory
 	Stat(path string) (Attrs, error)                                      // Retrieves file/directory attributes
 	StatFs() (FsInfo, error)                                              // Retrieves HDFS usage
+	Quota(path string) (DirQuota, error)                                  // Retrieves a folder's quota and usage, as last recorded
 	Mkdir(path string, mode os.FileMode) error                            // Creates a directory
 	MkdirWithGroup(path string, mode os.FileMode, groupname string) error // Creates a directory with specific group
 	Remove(path string) error                                             // Removes a file or directory
@@ -320,6 +321,36 @@ func (dfs *HdfsAccessorImpl) StatFs() (FsInfo, error) {
 		return FsInfo{}, unwrapAndTranslateError(err)
 	}
 	return dfs.AttrsFromFsInfo(fsInfo), nil
+}
+
+// Retrieves a folder's quota and usage from the quota's row
+func (dfs *HdfsAccessorImpl) Quota(path string) (DirQuota, error) {
+	dfs.lockHadoopClient()
+	defer dfs.unlockHadoopClient()
+
+	if dfs.MetadataClient == nil {
+		if err := dfs.connectMetadataClient(); err != nil {
+			return DirQuota{}, unwrapAndTranslateError(err)
+		}
+	}
+
+	startTime := time.Now()
+	cs, err := dfs.MetadataClient.GetLastUpdatedContentSummary(path)
+	duration := time.Since(startTime)
+
+	logger.Debug("Backend Quota", logger.Fields{Operation: StatFS, Path: path, Duration: fmt.Sprintf("%.3fms", duration.Seconds()*1000), Error: err})
+	if err != nil {
+		if !IsSuccessOrNonRetriableError(err) && needsReconnect(err) {
+			dfs.MetadataClient.Close()
+			dfs.MetadataClient = nil
+		}
+		return DirQuota{}, unwrapAndTranslateError(err)
+	}
+	answer := DirQuota{SpaceQuota: cs.SpaceQuota(), SpaceUsed: cs.SpaceConsumed(), NameQuota: cs.NameQuota(), Names: cs.FileAndDirectoryCount()}
+	if defaults, err := dfs.MetadataClient.ServerDefaults(); err == nil { // kept by the client
+		answer.Block, answer.Replication = defaults.BlockSize, int64(defaults.Replication)
+	}
+	return answer, nil
 }
 
 // Converts os.FileInfo + underlying proto-buf data into Attrs structure

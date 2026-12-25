@@ -236,13 +236,17 @@ func (wb *WriteBehind) localOnly(p string) bool {
 
 // Queues the staged content of file as a new generation and returns it. With no room in the
 // queue, the caller uploads that generation itself before returning; an upload that fails or
-// conflicts returns EIO, the bytes kept staged. Caller holds file.dataMutex.
+// conflicts returns EIO, or EDQUOT when the quota refused it, the bytes kept staged. Caller holds
+// file.dataMutex.
 func (wb *WriteBehind) enqueue(file *FileINode, size int64) (uint64, error) {
 	wb.mu.Lock()
 	e, err := wb.entryToStage(file)
 	if err != nil {
 		wb.mu.Unlock()
 		return 0, err
+	}
+	if e.base != nil && size < int64(e.base.Size) {
+		wb.fs.quota.freed(wb.fs.Clock.Now()) // once it lands, and again then
 	}
 	if e.counted || wb.hasRoom(size) {
 		gen := wb.queueGen(e, size)
@@ -258,7 +262,7 @@ func (wb *WriteBehind) enqueue(file *FileINode, size int64) (uint64, error) {
 	logger.Info("Write-behind queue full: this close uploads the file", logger.Fields{Operation: Flush, Path: p, Bytes: size})
 
 	if err := wb.publishGen(e, p, base, gen, true, size); err != nil {
-		return gen, syscall.EIO
+		return gen, uploadErrno(err)
 	}
 	return gen, nil
 }
@@ -377,7 +381,7 @@ func (wb *WriteBehind) await(p string, gen uint64) error {
 		}
 		if e.unresolved() {
 			e.reported = true
-			return syscall.EIO
+			return uploadErrno(e.err)
 		}
 		wb.cond.Wait()
 	}
@@ -404,7 +408,7 @@ func (wb *WriteBehind) takeError(p string) error {
 	defer wb.mu.Unlock()
 	if e, ok := wb.entries[p]; ok && e.unresolved() && !e.reported {
 		e.reported = true
-		return syscall.EIO
+		return uploadErrno(e.err)
 	}
 	return nil
 }
@@ -498,6 +502,9 @@ func (wb *WriteBehind) publishGen(e *wbEntry, p string, base *Attrs, gen uint64,
 	wb.mu.Unlock()
 
 	if landed {
+		if base != nil && tuple.Size < base.Size {
+			wb.fs.quota.freed(wb.fs.Clock.Now())
+		}
 		file.lockFileHandles()
 		file.loadedBase = &tuple
 		file.unlockFileHandles()
@@ -547,6 +554,11 @@ func (wb *WriteBehind) publish(e *wbEntry, p string, base *Attrs, gen uint64) (A
 			joins++
 			write--
 			base = e.file.loadedBase
+			continue
+		}
+		if errors.Is(err, syscall.EDQUOT) && wb.fs.quota.freedLately(wb.fs.Clock.Now()) {
+			time.Sleep(time.Second) // the room may be there, and not counted yet
+			write--
 			continue
 		}
 		if !errors.Is(err, errTempGone) || write == wbTempWrites {
@@ -961,7 +973,7 @@ func (wb *WriteBehind) settle(prefix string) error {
 		return syscall.EBUSY
 	}
 	if len(out) > 0 {
-		return syscall.EIO
+		return wb.unresolvedErrno(prefix)
 	}
 	return nil
 }

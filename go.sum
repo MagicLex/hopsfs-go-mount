@@ -4,6 +4,8 @@ github.com/BurntSushi/toml v0.4.1 h1:GaI7EiDXDRfa8VshkTj7Fym7ha+y8/XxIgD2okUIjLw
 github.com/BurntSushi/toml v0.4.1/go.mod h1:CxXYINrC8qIiEnFrOxCa7Jy5BFHlXnUU2pbicEuybxQ=
 github.com/MagicLex/hopsfs-go-client/v2 v2.6.3-0.20261224053751-cecd4988f957 h1:5NDdIpuUifEoM2RJQhsiyI+bXbReapvu+zv8rqSb2gE=
 github.com/MagicLex/hopsfs-go-client/v2 v2.6.3-0.20261224053751-cecd4988f957/go.mod h1:gDgguXVzMeHxKjFt5iv414mETvTjmF4D6RwjlG91mwE=
+github.com/MagicLex/hopsfs-go-client/v2 v2.6.3-0.20261225132502-82e0a9568f65 h1:tmT0ENDagEGm6R/H0tB3WCX2UszQuCq/dIlJJYU4kVQ=
+github.com/MagicLex/hopsfs-go-client/v2 v2.6.3-0.20261225132502-82e0a9568f65/go.mod h1:gDgguXVzMeHxKjFt5iv414mETvTjmF4D6RwjlG91mwE=
 github.com/Microsoft/go-winio v0.5.2/go.mod h1:WpS1mjBmmwHBEWmogvA2mj8546UReBk4v8QkMxJ6pZY=
 github.com/Microsoft/go-winio v0.6.2 h1:F2VQgta7ecxGYO8k3ZZz3RS8fVIXVxONVUPlNERoyfY=
 github.com/Microsoft/go-winio v0.6.2/go.mod h1:yd8OoFMLzJbo9gZq8j5qaps8bJ9aShtEA8Ipt1oGCvU=

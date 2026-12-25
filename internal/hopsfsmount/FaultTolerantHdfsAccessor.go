@@ -119,6 +119,11 @@ func (fta *FaultTolerantHdfsAccessor) StatFs() (FsInfo, error) {
 	}
 }
 
+// Retrieves a folder's quota. One attempt: a write waits for the answer, and goes on without one.
+func (fta *FaultTolerantHdfsAccessor) Quota(path string) (DirQuota, error) {
+	return fta.Impl.Quota(path)
+}
+
 // Creates a directory
 func (fta *FaultTolerantHdfsAccessor) Mkdir(path string, mode os.FileMode) error {
 	op := fta.RetryPolicy.StartOperation()
