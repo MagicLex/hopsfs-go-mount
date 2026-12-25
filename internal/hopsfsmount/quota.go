@@ -245,19 +245,18 @@ func (c *quotaCache) renew(fs *FileSystem, folder string, since time.Time) <-cha
 	return renewed
 }
 
-// noRoomMessage says for the log what a refused file of size bytes needs and what is left.
+// noRoomMessage says for the log what a refused file of size bytes needs and what is left, both as HopsFS counts.
 func (fs *FileSystem) noRoomMessage(size int64) string {
-	c, folder, now := &fs.quota, fs.quotaFolder(), fs.Clock.Now()
-	answer, askedAt, _ := c.get()
-	if folder != "" && now.Sub(askedAt) >= quotaFresh {
-		answer = c.ask(fs, folder, askedAt)
+	folder := fs.quotaFolder()
+	answer, askedAt, _ := fs.quota.get()
+	if folder != "" && fs.Clock.Now().Sub(askedAt) >= quotaFresh {
+		answer = fs.quota.ask(fs, folder, askedAt)
 	}
-	answer = c.withFreed(answer, now)
 	switch {
 	case answer.NameQuota >= 0 && answer.Names >= answer.NameQuota:
 		return fmt.Sprintf("The project has no room for one more file: it has %d files and folders of %d", answer.Names, answer.NameQuota)
 	case answer.SpaceQuota >= 0:
-		return fmt.Sprintf("The project's storage has no room for this file: it needs %d bytes, and %d of %d are free", answer.needs(size), answer.left(), answer.SpaceQuota)
+		return fmt.Sprintf("The project's storage has no room for this file of %d bytes: HopsFS counts whole blocks during a save, here %d bytes, and %d of %d are free", size, answer.needs(size), answer.left(), answer.SpaceQuota)
 	}
 	return "The project's quota has no room for this file"
 }

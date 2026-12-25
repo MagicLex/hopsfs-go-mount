@@ -356,7 +356,7 @@ func TestARefusedSaveNamesItsSizeInTheLog(t *testing.T) {
 	t.Run("bytes", func(t *testing.T) {
 		withQuota(t, prepare, func(e *quotaEnv) {
 			log, q := refused(e, "-setSpaceQuota", "10m"), e.fs.dirQuota()
-			assert.Contains(t, log, fmt.Sprintf("it needs %d bytes, and %d of %d are free", blockSize*q.Replication, 10<<20-q.SpaceUsed, 10<<20))
+			assert.Contains(t, log, fmt.Sprintf("this file of %d bytes: HopsFS counts whole blocks during a save, here %d bytes, and %d of %d are free", keepSize, blockSize*q.Replication, 10<<20-q.SpaceUsed, 10<<20))
 		})
 	})
 	t.Run("files", func(t *testing.T) {
