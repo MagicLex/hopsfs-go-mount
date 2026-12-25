@@ -12,7 +12,6 @@ import (
 const (
 	fsyncLongestWait = 20 * time.Second // of one call, beside others; a program that saves alone waits half of it
 	fsyncLeastCost   = 1 << 20          // so that small files are bound in saves too
-	fsyncJoinsFor    = 10 * time.Second
 )
 
 // fsyncPace spaces the saves at an fsync by the bytes that they send to HopsFS again, for the whole mount.
