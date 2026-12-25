@@ -630,6 +630,12 @@ func (file *FileINode) Setattr(ctx context.Context, req *fuse.SetattrRequest, re
 		return err_out
 	}
 
+	if req.Valid.Mode() && req.Mode != file.attrs().Mode || req.Valid.Uid() || req.Valid.Gid() {
+		if err := file.checkNameIsItsOwn(); err != nil {
+			return err
+		}
+	}
+
 	// For other setattr operations, use fileMutex to protect metadata
 	file.lockFile()
 	defer file.unlockFile()
@@ -657,6 +663,44 @@ func (file *FileINode) Setattr(ctx context.Context, req *fuse.SetattrRequest, re
 	}
 
 	return nil
+}
+
+// checkNameIsItsOwn is ESTALE when a handle holds the file and another client gave its name to another
+// file: HopsFS changes a mode or an owner by name, so the change would go to that one. The kernel looks
+// the name up again for a chmod by name, and a program that has the file open gets the error.
+// Lock order: dataMutex (3) → fileHandleMutex (1)
+func (file *FileINode) checkNameIsItsOwn() error {
+	id := file.openID()
+	if id == 0 {
+		return nil
+	}
+	named, err := file.FileSystem.getDFSConnector().Stat(file.AbsolutePath())
+	if err != nil {
+		return err
+	}
+	if err := sameFile(id, named.Inode); err != nil {
+		file.leaveFolder()
+		return err
+	}
+	return nil
+}
+
+// openID is the id on HopsFS of the file that the open handles hold, 0 when there is none or it is not known.
+func (file *FileINode) openID() uint64 {
+	file.lockData()
+	defer file.unlockData()
+	file.lockFileHandles()
+	defer file.unlockFileHandles()
+	if len(file.activeHandles) == 0 {
+		return 0
+	}
+	if id := file.proxyInode.Load(); id != 0 {
+		return id
+	}
+	if file.loadedBase != nil { // once this mount wrote to the file
+		return file.loadedBase.Inode
+	}
+	return 0
 }
 
 // setattrUnlinked changes the mode and times of a deleted file that a handle still holds: here only.
