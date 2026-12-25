@@ -114,7 +114,7 @@ func TestFailedStatLeavesANodeMadeUnderItsNameSince(t *testing.T) {
 
 	connector.EXPECT().Stat("/f").Return(Attrs{}, syscall.ENOENT)
 	var attr fuse.Attr
-	assert.Equal(t, syscall.ENOENT, file.Attr(nil, &attr))
+	assert.Equal(t, syscall.ESTALE, file.Attr(nil, &attr))
 
 	assert.Equal(t, other, root.getChildInode("test", "f"))
 }
@@ -131,7 +131,7 @@ func TestFailedStatWhileItsDirectoryIsRenamedRecordsNothingAbsent(t *testing.T) 
 	connector.EXPECT().Stat("/d/f").Return(Attrs{}, syscall.ENOENT)
 	statDuringRename(connector, "/d", "/d2", func() {
 		var attr fuse.Attr
-		assert.Equal(t, syscall.ENOENT, file.Attr(nil, &attr))
+		assert.Equal(t, syscall.ESTALE, file.Attr(nil, &attr))
 	})
 	assert.Nil(t, root.Rename(nil, &fuse.RenameRequest{OldName: "d", NewName: "d2"}, root))
 
@@ -157,7 +157,7 @@ func TestFailedStatSpanningARenameAndItsReversalRecordsNothingAbsent(t *testing.
 		return root.Rename(nil, &fuse.RenameRequest{OldName: "g", NewName: "f"}, root)
 	})
 	var attr fuse.Attr
-	assert.Equal(t, syscall.ENOENT, file.Attr(nil, &attr))
+	assert.Equal(t, syscall.ESTALE, file.Attr(nil, &attr))
 
 	assert.False(t, root.checkNegativeCache("test", "f"))
 }
