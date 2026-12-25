@@ -47,11 +47,12 @@ func (fh *FileHandle) Truncate(size int64) error {
 	defer fh.File.unlockData()
 
 	// as an optimization the file is initially opened in readonly mode
-	err := fh.File.upgradeHandleForWriting(fh, Truncate)
+	err := fh.File.upgradeHandleForWriting(fh, Truncate, false)
 	if err != nil {
 		return err
 	}
 
+	fh.File.edited = true
 	sizeChanged, err := fh.File.fileProxy.Truncate(size)
 	if err != nil {
 		logger.Error("Failed to truncate file", fh.logInfo(logger.Fields{Operation: Truncate, Bytes: size, Error: err}))
@@ -111,13 +112,16 @@ func (fh *FileHandle) Write(ctx context.Context, req *fuse.WriteRequest, resp *f
 	// as an optimization the file is initially opened in readonly mode. A
 	// failed upgrade leaves the read only proxy, whose WriteAt is fatal, so
 	// its error must go back to the caller instead of into WriteAt.
-	if err := fh.File.upgradeHandleForWriting(fh, Write); err != nil {
+	adds := req.FileFlags&fuse.OpenAppend != 0 && req.Flags&fuse.WriteCache == 0
+	if err := fh.File.upgradeHandleForWriting(fh, Write, adds); err != nil {
 		logger.Error("Failed to upgrade file handle for writing", fh.logInfo(logger.Fields{Operation: Write, Error: err}))
 		return err
 	}
 
 	offset := req.Offset
-	if lrwfp, ok := fh.File.fileProxy.(*LocalRWFileProxy); ok && req.FileFlags&fuse.OpenAppend != 0 && req.Flags&fuse.WriteCache == 0 {
+	if !adds {
+		fh.File.edited = true
+	} else if lrwfp, ok := fh.File.fileProxy.(*LocalRWFileProxy); ok {
 		// The kernel puts an append at the end it knows, which another client may have moved.
 		info, err := lrwfp.localFile.Stat()
 		if err != nil {
@@ -163,7 +167,7 @@ func (fh *FileHandle) Write(ctx context.Context, req *fuse.WriteRequest, resp *f
 func (fh *FileHandle) Flush(ctx context.Context, req *fuse.FlushRequest) error {
 	fh.File.lockData()
 	defer fh.File.unlockData()
-	return fh.File.flushToDFS(Flush)
+	return fh.tellWriter(fh.File.flushToDFS(Flush))
 }
 
 // Responds to the FUSE Fsync request
@@ -177,7 +181,7 @@ func (fh *FileHandle) Fsync(ctx context.Context, req *fuse.FsyncRequest) error {
 
 	fh.File.lockData()
 	defer fh.File.unlockData()
-	return fh.File.flushToDFS(Fsync)
+	return fh.tellWriter(fh.File.flushToDFS(Fsync))
 }
 
 // Closes the handle

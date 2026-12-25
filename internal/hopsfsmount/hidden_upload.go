@@ -115,9 +115,17 @@ func (file *FileINode) takeName(h *hiddenUpload, w HdfsWriter) error {
 		}
 	}
 	name := file.AbsolutePath()
+	if other, err := file.hasOtherVersion(name); err != nil {
+		return err
+	} else if other {
+		return errOtherVersion
+	}
 	err := connector().Rename2(h.path(), name, hdfs.RENAME_OPTION_NONE)
 	if err != nil {
 		if landed, statErr := connector().Stat(name); statErr != nil || landed.FileID != w.FileID() {
+			if _, goneErr := connector().Stat(h.path()); goneErr != nil {
+				file.doubt = w.FileID() // the rename may have run
+			}
 			return uploadGone(err)
 		} // else HopsFS made the rename and its answer was lost
 	}

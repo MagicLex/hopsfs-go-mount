@@ -28,6 +28,14 @@ type openEnv struct {
 	mnt string       // this test's directory in the mount
 	dir string       // the same on HopsFS
 	ext *hdfs.Client // another HopsFS client
+	fs  *FileSystem
+}
+
+func (e *openEnv) swapConnector(wrap func(HdfsAccessor) HdfsAccessor) {
+	e.fs.hdfsAccessorsLock.Lock()
+	defer e.fs.hdfsAccessorsLock.Unlock()
+	require.Len(e.t, e.fs.HdfsAccessors, 1)
+	e.fs.HdfsAccessors[0] = wrap(e.fs.HdfsAccessors[0])
 }
 
 func (e *openEnv) local(name string) string  { return path.Join(e.mnt, name) }
@@ -70,7 +78,7 @@ func withOpenEnvFS(t *testing.T, fn func(t *testing.T, e *openEnv, filesystem *F
 	require.NoError(t, ext.Mkdir(dir, 0755))
 	t.Cleanup(func() { ext.RemoveAll(dir) })
 	withMountAndPrefixesFS(t, base, false, []string{"*"}, func(mnt string, _ HdfsAccessor, filesystem *FileSystem) {
-		fn(t, &openEnv{t: t, mnt: path.Join(mnt, path.Base(dir)), dir: dir, ext: ext}, filesystem)
+		fn(t, &openEnv{t: t, mnt: path.Join(mnt, path.Base(dir)), dir: dir, ext: ext, fs: filesystem}, filesystem)
 	})
 }
 

@@ -67,6 +67,14 @@ type FileINode struct {
 	pendingDFSWriter HdfsWriter    // Writer from initial create, reused on first flush to avoid redundant Remove+Recreate
 	loadedBase       *Attrs        // HopsFS status the staged content was loaded from, or landed as; set under fileHandleMutex, but for a failed write, which holds dataMutex
 	saveNumber       uint32        // in the name of the hidden file that a save writes, 0 before the first one; protected by dataMutex
+	copyOf           version       // the version on HopsFS that the local copy is of; this and the next seven are set as loadedBase is
+	onHopsFS         int64         // the local copy's bytes up to here are in that version, and those behind it were added here
+	edited           bool          // the local copy has had another change than an append since
+	doubt            uint64        // the file of a save whose rename may have run, 0: none
+	joins            int           // of the save that runs
+	conflictPath     string        // where the copy went when another client had saved the file
+	conflictID       uint64        // the file that a save made there
+	untold           bool          // a reader's close found that conflict, and no program that writes knows of it
 	trackedNode
 
 	// The file's name was deleted, or given to another file by a rename, through this mount. What
@@ -169,6 +177,7 @@ func (file *FileINode) Attr(ctx context.Context, a *fuse.Attr) error {
 // Responds to the FUSE file open request (creates new file handle)
 // Lock order: fileMutex (2) → fileHandleMutex (1) via NewFileHandle
 func (file *FileINode) Open(ctx context.Context, req *fuse.OpenRequest, resp *fuse.OpenResponse) (fs.Handle, error) {
+	file.joinBesideWriter()
 	file.lockFile()
 	defer file.unlockFile()
 
@@ -368,6 +377,7 @@ func (file *FileINode) flushToDFS(operation string) error {
 	defer file.InvalidateMetadataCache()
 
 	op := file.FileSystem.RetryPolicy.StartOperation()
+	file.joins = 0
 	asked, waits := false, int(quotaCounted/time.Second) // for room in the quota
 	for {
 		if file.unlinked.Load() { // since the attempt before
@@ -379,6 +389,13 @@ func (file *FileINode) flushToDFS(operation string) error {
 		logger.Debug("Flush Attempt completed", file.logInfo(logger.Fields{Operation: operation}))
 		if err != nil && file.unlinkedByNow() {
 			continue // refused as the file is gone: a reconnect would only cut the writers of other files
+		}
+		if err == errJoined {
+			continue
+		}
+		if err == syscall.ESTALE { // the bytes are in the conflict file
+			file.isDirty = false
+			return err
 		}
 		if err == syscall.EDQUOT {
 			if !asked && file.makeRoom() {
@@ -482,7 +499,7 @@ func (file *FileINode) flushAttempt(operation string) (err error) {
 			return createErr
 		}
 		defer func() {
-			if err != nil {
+			if err != nil && err != errJoined && err != syscall.ESTALE {
 				err = uploadGone(err)
 				file.removeHidden(hidden, err)
 			}
@@ -542,7 +559,9 @@ func (file *FileINode) flushAttempt(operation string) (err error) {
 		return err
 	}
 	if hidden != nil {
-		if err = file.takeName(hidden, w); err != nil {
+		if err = file.takeName(hidden, w); err == errOtherVersion {
+			return file.saveBesideOther(hidden, w.FileID(), lrwfp)
+		} else if err != nil {
 			logger.Error("The saved file did not take its name", file.logInfo(logger.Fields{Operation: operation, From: hidden.path(), Error: err}))
 			return err
 		}
@@ -558,6 +577,7 @@ func (file *FileINode) flushAttempt(operation string) (err error) {
 	// The server-assigned mtime is needed for cache validation on subsequent reads. Without a status
 	// the local copy is not kept.
 	landed := file.statusAfterUpload(operation, w)
+	file.savedAs(w.FileID(), written)
 	file.lockFileHandles()
 	file.loadedBase = landed
 	if landed != nil {
@@ -870,7 +890,7 @@ func (file *FileINode) downloadToStaging(stagingFile *os.File, operation string,
 // A file that left its folder is back in it before HopsFS is asked for the name, and through the copy:
 // a delete or a rename here in that time finds the file and marks it. Without a copy it leaves again.
 // No stat takes it out meanwhile, as that needs fileHandleMutex, which the caller holds.
-func (file *FileINode) stagingForWrite(reader ReadSeekCloser) (*os.File, error) {
+func (file *FileINode) stagingForWrite(reader ReadSeekCloser, alone bool) (*os.File, error) {
 	left := file.hasLeft()
 	for {
 		if file.unlinked.Load() {
@@ -883,7 +903,11 @@ func (file *FileINode) stagingForWrite(reader ReadSeekCloser) (*os.File, error) 
 			}
 			return nil, syscall.ESTALE
 		}
-		stagingFile, err := file.createStagingFile(Open, true, statusOf(reader).FileID)
+		id := statusOf(reader).FileID
+		if alone {
+			id = 0
+		}
+		stagingFile, err := file.createStagingFile(Open, true, id)
 		if err == nil {
 			return stagingFile, nil
 		}
@@ -964,7 +988,10 @@ func (file *FileINode) NewFileHandle(existsInDFS bool, flags fuse.OpenFlags) (*F
 		if err != nil {
 			return nil, err
 		}
-		fh.File.fileProxy = &LocalRWFileProxy{localFile: stagingFile, file: file}
+		if err := file.setLocalCopy(stagingFile); err != nil {
+			stagingFile.Close()
+			return nil, err
+		}
 		logger.Info("Opened file, RW handle", fh.logInfo(logger.Fields{Operation: operation, Flags: fh.fileFlags}))
 	} else {
 		readable := !flags.IsWriteOnly()
@@ -997,7 +1024,10 @@ func (file *FileINode) NewFileHandle(existsInDFS bool, flags fuse.OpenFlags) (*F
 						localFile.Close()
 						return nil, err
 					}
-					fh.File.fileProxy = &LocalRWFileProxy{localFile: localFile, file: file}
+					if err := file.setLocalCopy(localFile); err != nil {
+						localFile.Close()
+						return nil, err
+					}
 				}
 			}
 
@@ -1167,7 +1197,7 @@ func (file *FileINode) checkReadAccess(absPath string) error {
 // changes RO file handle to RW
 // Lock order: fileHandleMutex (1) alone
 // Called from Write/Truncate which hold dataMutex (3), so order is: dataMutex (3) → fileHandleMutex (1)
-func (file *FileINode) upgradeHandleForWriting(me *FileHandle, operation string) error {
+func (file *FileINode) upgradeHandleForWriting(me *FileHandle, operation string, adds bool) error {
 	file.lockFileHandles()
 	defer file.unlockFileHandles()
 
@@ -1203,14 +1233,16 @@ func (file *FileINode) upgradeHandleForWriting(me *FileHandle, operation string)
 		// the staging copy cannot be made: the file stays readable and a later
 		// write tries the switch again.
 		file.fileProxy = nil
-		stagingFile, err := file.stagingForWrite(remoteROFileProxy.hdfsReader)
+		stagingFile, err := file.stagingForWrite(remoteROFileProxy.hdfsReader, adds && len(file.activeHandles) == 1 && me.fileFlags.IsWriteOnly())
+		if err == nil {
+			err = file.setLocalCopy(stagingFile)
+		}
 		if err != nil {
 			file.fileProxy = remoteROFileProxy
 			return err
 		}
 
 		remoteROFileProxy.hdfsReader.Close() // close this read only handle
-		file.fileProxy = &LocalRWFileProxy{localFile: stagingFile, file: file}
 		file.letGo()
 		logger.Info("Open handle upgrade to support RW ", file.logInfo(logger.Fields{Operation: operation}))
 		return nil
