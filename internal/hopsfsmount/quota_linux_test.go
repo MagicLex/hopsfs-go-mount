@@ -132,7 +132,10 @@ func TestDfShowsTheQuota(t *testing.T) {
 		dfsadmin(t, "-setQuota", strconv.Itoa(names), e.dir)
 		e.put("keep", keepSize)
 		used = e.recorded(keepSize)
-		count = e.usage().FileAndDirectoryCount()
+		infos, err := e.ext.ReadDir(e.dir)
+		require.NoError(t, err)
+		count = int64(len(infos)) + 1 // the folder itself
+		require.Eventually(t, func() bool { return e.usage().FileAndDirectoryCount() == count }, time.Minute, 100*time.Millisecond)
 	}, func(e *quotaEnv) {
 		st := statfs(t, e.mnt)
 		assert.EqualValues(t, space, st.Blocks*uint64(st.Bsize), "size")

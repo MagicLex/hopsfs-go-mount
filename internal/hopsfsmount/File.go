@@ -123,6 +123,8 @@ func (file *FileINode) Attr(ctx context.Context, a *fuse.Attr) error {
 				// A file this mount knew has gone from the backend: the one
 				// ENOENT on a known file, so it is logged at the default level.
 				logger.Warn("Known file not found on backend", logger.Fields{Operation: GetattrFile, Path: file.AbsolutePath(), Error: err})
+				file.leaveFolder()
+				return syscall.ESTALE // see Open: a call by name looks the name up again
 			}
 			return err
 		}
@@ -162,6 +164,12 @@ func (file *FileINode) Open(ctx context.Context, req *fuse.OpenRequest, resp *fu
 		if handle != nil {
 			file.RemoveHandle(handle)
 		}
+		return nil, syscall.ESTALE
+	}
+	if err == syscall.ENOENT {
+		// Another client deleted it, and the kernel still has the name. ESTALE has it look the name up
+		// again, and make the file when the program asked for that.
+		file.leaveFolder()
 		return nil, syscall.ESTALE
 	}
 	if err != nil {
