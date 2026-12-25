@@ -503,7 +503,7 @@ func (wb *WriteBehind) publishGen(e *wbEntry, p string, base *Attrs, gen uint64,
 
 	if landed {
 		if base != nil {
-			wb.fs.quota.free(wb.fs.Clock.Now(), int64(base.Size), 0) // what the old file held
+			wb.fs.quota.free(wb.fs.Clock.Now(), max(int64(base.Size)-int64(tuple.Size), 0), 0) // what the old file held above the new one's
 		}
 		file.lockFileHandles()
 		file.loadedBase = &tuple
