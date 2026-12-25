@@ -5,8 +5,11 @@ package hopsfsmount
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"time"
+
+	"hopsworks.ai/hopsfsmount/internal/hopsfsmount/logger"
 )
 
 const (
@@ -22,6 +25,40 @@ type fsyncPace struct {
 	mutex   sync.Mutex
 	balance int64 // below 0 while saves are not paid for yet
 	at      time.Time
+	count   fsyncCount
+}
+
+// fsyncCount is what the fsyncs since the last line in the log have done.
+type fsyncCount struct {
+	since                             time.Time
+	calls, saves, failed, sent, again int64
+	joins                             int
+	longest                           time.Duration
+}
+
+// fsyncLine is how the line of the counts begins, at the level that a pod's mount logs. It names no file.
+const fsyncLine = "Fsyncs of this mount"
+
+// add counts one fsync, and writes the line once a minute at most.
+func (p *fsyncPace) add(now time.Time, one fsyncCount) {
+	p.mutex.Lock()
+	defer p.mutex.Unlock()
+	c := &p.count
+	if c.since.IsZero() {
+		c.since = now
+	}
+	c.calls++
+	c.saves += one.saves
+	c.failed += one.failed
+	c.sent += one.sent
+	c.again += one.again
+	c.joins += one.joins
+	c.longest = max(c.longest, one.longest)
+	if now.Sub(c.since) >= time.Minute {
+		logger.Warn(fmt.Sprintf("%s: %d calls, %d saves, %d failed, %d bytes sent, %d of them again, %d joins, longest wait %d ms, in %d s", fsyncLine,
+			c.calls, c.saves, c.failed, c.sent, c.again, c.joins, c.longest.Milliseconds(), int(now.Sub(c.since).Seconds())), logger.Fields{Operation: Fsync})
+		*c = fsyncCount{}
+	}
 }
 
 // take charges a save and returns how long it has to wait for the ones before it. A save costs at most
@@ -51,19 +88,21 @@ func (p *fsyncPace) take(now time.Time, cost int64) time.Duration {
 
 // waitForFsync holds an fsync back as the pace says, without dataMutex. A signal ends the wait and not
 // the save: an fsync that fails for a program's timer would read as a broken disk.
-func (file *FileINode) waitForFsync(ctx context.Context) {
+func (file *FileINode) waitForFsync(ctx context.Context) time.Duration {
 	file.lockData()
 	dirty, again := file.isDirty, file.again
 	file.unlockData()
 	if !dirty {
-		return
+		return 0
 	}
 	wait := file.FileSystem.fsyncPace.take(file.FileSystem.Clock.Now(), again)
 	if wait <= 0 {
-		return
+		return 0
 	}
+	begun := file.FileSystem.Clock.Now()
 	select {
 	case <-file.FileSystem.Clock.After(wait):
 	case <-ctx.Done():
 	}
+	return file.FileSystem.Clock.Now().Sub(begun)
 }
