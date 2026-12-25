@@ -27,6 +27,7 @@ const (
 	To                            = "to"
 	Chmod                         = "chmod"
 	CheckAccess                   = "check_access"
+	UnderConstruction             = "under_construction"
 	Link                          = "link"
 	ReadLink                      = "read_link"
 	Symlink                       = "symlink"

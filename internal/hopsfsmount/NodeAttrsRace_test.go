@@ -70,7 +70,9 @@ func expectUpload(mockCtrl *gomock.Controller, connector *MockHdfsAccessor, path
 		}
 		return nil
 	})
-	connector.EXPECT().CreateFileWithGroup(path, gomock.Any(), true, gomock.Any()).Return(writer, nil)
+	writer.EXPECT().FileID().Return(uint64(0)).AnyTimes()
+	connector.EXPECT().CreateFileWithGroup(gomock.Any(), gomock.Any(), true, gomock.Any()).Return(writer, nil)
+	connector.EXPECT().Rename2(gomock.Any(), path, gomock.Any()).Return(nil)
 }
 
 // newMeeting returns a function that each of two goroutines calls once, and

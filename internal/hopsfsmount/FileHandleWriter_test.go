@@ -75,7 +75,9 @@ func TestFaultTolerantWriteFile(t *testing.T) {
 
 	hdfsAccessor.EXPECT().StatFs().Return(FsInfo{capacity: uint64(100), used: uint64(20), remaining: uint64(80)}, nil).AnyTimes()
 	hdfsAccessor.EXPECT().Remove("/testWriteFile_1").Return(nil).AnyTimes()
-	hdfsAccessor.EXPECT().CreateFileWithGroup(fileName, os.FileMode(0757), gomock.Any(), gomock.Any()).DoAndReturn(func(path string,
+	hdfswriter.EXPECT().FileID().Return(uint64(0)).AnyTimes()
+	hdfsAccessor.EXPECT().Rename2(gomock.Any(), fileName, gomock.Any()).Return(nil).AnyTimes()
+	hdfsAccessor.EXPECT().CreateFileWithGroup(gomock.Any(), os.FileMode(0757), gomock.Any(), gomock.Any()).DoAndReturn(func(path string,
 		mode os.FileMode, overwrite bool, groupname string) (HdfsWriter, error) {
 		return hdfswriter, nil
 	}).AnyTimes()
@@ -212,7 +214,7 @@ func TestWriteClosesTheReaderOfAFailedDownloadToStaging(t *testing.T) {
 // A flush refused with EBUSY, the client's word for a subtree lock it has
 // waited out, retries without closing the shared client: the mock refuses
 // any Close. The first writer's Close is the refused call, so the retry
-// recreates the file with a second writer.
+// writes a hidden file with a second writer, which takes the name.
 func TestFlushKeepsTheClientOnASubtreeLock(t *testing.T) {
 	mockCtrl := gomock.NewController(t)
 	mockClock := &MockClock{}
@@ -228,7 +230,9 @@ func TestFlushKeepsTheClientOnASubtreeLock(t *testing.T) {
 	accepted.EXPECT().Write(gomock.Any()).Return(11, nil).AnyTimes()
 	accepted.EXPECT().Close().Return(nil).AnyTimes()
 	hdfsAccessor.EXPECT().CreateFileWithGroup(fileName, gomock.Any(), gomock.Any(), gomock.Any()).Return(refused, nil)
-	hdfsAccessor.EXPECT().CreateFileWithGroup(fileName, gomock.Any(), gomock.Any(), gomock.Any()).Return(accepted, nil)
+	accepted.EXPECT().FileID().Return(uint64(0)).AnyTimes()
+	hdfsAccessor.EXPECT().CreateFileWithGroup(gomock.Not(fileName), gomock.Any(), gomock.Any(), gomock.Any()).Return(accepted, nil)
+	hdfsAccessor.EXPECT().Rename2(gomock.Not(fileName), fileName, gomock.Any()).Return(nil)
 	hdfsAccessor.EXPECT().Remove(fileName).Return(nil).AnyTimes()
 	hdfsAccessor.EXPECT().Stat(fileName).Return(Attrs{Name: fileName}, nil).AnyTimes()
 	hdfsAccessor.EXPECT().Chown(fileName, gomock.Any(), gomock.Any()).Return(nil).AnyTimes()

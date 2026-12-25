@@ -163,7 +163,12 @@ func (dir *DirINode) ReadDirAll(ctx context.Context) ([]fuse.Dirent, error) {
 	listingExpires := dir.FileSystem.Clock.Now().Add(CacheListingAttrsDuration)
 
 	entries := make([]fuse.Dirent, 0, len(allAttrs))
+	old := false // a hidden file that a mount may have left
 	for _, a := range allAttrs {
+		if isHiddenUpload(a) {
+			old = old || dir.FileSystem.Clock.Now().Sub(a.Mtime) >= hiddenUploadAge
+			continue
+		}
 		if dir.FileSystem.IsPathAllowed(dir.AbsolutePathForChild(a.Name)) {
 			entries = append(entries, fuse.Dirent{
 				Inode: a.Inode,
@@ -173,6 +178,10 @@ func (dir *DirINode) ReadDirAll(ctx context.Context) ([]fuse.Dirent, error) {
 			a.Expires = listingExpires
 			dir.addOrUpdateChild(dir, a.Name, a, true)
 		}
+	}
+
+	if old {
+		go dir.FileSystem.removeLeft(absolutePath, allAttrs)
 	}
 
 	if dir.isRoot() && dir.FileSystem.HasVirtualDirectory() {
@@ -360,6 +369,12 @@ func (dir *DirINode) Remove(ctx context.Context, req *fuse.RemoveRequest) error 
 		defer file.nameMutex.Unlock()
 	}
 	err := dir.FileSystem.getDFSConnector().Remove(targetPath)
+	if err == syscall.ENOTEMPTY {
+		sub, _ := dir.getChildInode(Remove, req.Name).(*DirINode)
+		if !sub.hasVisibleChild() && dir.FileSystem.emptyOfHidden(targetPath) {
+			err = dir.FileSystem.getDFSConnector().Remove(targetPath)
+		}
+	}
 	if err == nil {
 		dir.entriesChanged.Store(true)
 		if file != nil {

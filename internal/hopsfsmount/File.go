@@ -56,7 +56,7 @@ type FileINode struct {
 	fileHandleMutex  sync.Mutex    // mutex for activeHandles slice and fileProxy lifecycle
 	newToKernel      atomic.Bool   // an open took another client's file, and the kernel has not asked for its size since
 	dataMutex        sync.Mutex    // mutex for all I/O operations (read/write/truncate/flush) and isDirty flag
-	nameMutex        sync.Mutex    // held while this mount deletes the file, renames it or renames another one over it, and while an upload makes the file by its name
+	nameMutex        sync.Mutex    // held while this mount deletes the file, renames it or renames another one over it, and while an upload makes its hidden file or gives it the name
 	isDirty          bool          // tracks if file has unflushed writes (protected by dataMutex)
 	changedHere      atomic.Bool   // the staging copy has had writes of this mount since it was last known to be a version on HopsFS
 	sharedUntil      time.Time     // until then an open beside another one shares its copy unasked (protected by fileHandleMutex)
@@ -65,6 +65,7 @@ type FileINode struct {
 	toldSize         atomic.Uint64 // the size the kernel was told last
 	pendingDFSWriter HdfsWriter    // Writer from initial create, reused on first flush to avoid redundant Remove+Recreate
 	loadedBase       *Attrs        // HopsFS status the staged content was loaded from, or landed as; set under fileHandleMutex, but for a failed write, which holds dataMutex
+	saveNumber       uint32        // in the name of the hidden file that a save writes, 0 before the first one; protected by dataMutex
 	trackedNode
 
 	// The file's name was deleted, or given to another file by a rename, through this mount. What
@@ -329,6 +330,7 @@ func (file *FileINode) markDirty() {
 // Flushes file to DFS if dirty
 // Lock order: dataMutex (3) held by caller → fileHandleMutex (1) via flushAttempt
 func (file *FileINode) flushToDFS(operation string) error {
+	const quotaWaits = 5 // attempts, a second apart: HopsFS counts a delete in the quota up to 3 s later
 	file.flushes++
 	if file.unlinked.Load() {
 		file.isDirty = false
@@ -358,6 +360,7 @@ func (file *FileINode) flushToDFS(operation string) error {
 	defer file.InvalidateMetadataCache()
 
 	op := file.FileSystem.RetryPolicy.StartOperation()
+	asked, waits := false, 0 // for room in the quota
 	for {
 		if file.unlinked.Load() { // since the attempt before
 			file.isDirty = false
@@ -368,6 +371,17 @@ func (file *FileINode) flushToDFS(operation string) error {
 		logger.Debug("Flush Attempt completed", file.logInfo(logger.Fields{Operation: operation}))
 		if err != nil && file.unlinkedByNow() {
 			continue // refused as the file is gone: a reconnect would only cut the writers of other files
+		}
+		if err == syscall.EDQUOT {
+			if !asked && file.makeRoom() {
+				waits = quotaWaits
+			}
+			if asked = true; waits > 0 {
+				waits--
+				time.Sleep(time.Second)
+				continue
+			}
+			logger.Error("The storage quota has no room for this save. The file on HopsFS counts until the new one is whole, so that it is not lost", file.logInfo(logger.Fields{Operation: operation}))
 		}
 		if err == io.EOF || IsSuccessOrNonRetriableError(err) || !op.ShouldRetry("Flush() %s", err) {
 			if err == nil {
@@ -435,32 +449,9 @@ func (file *FileINode) holdPath() (release func()) {
 	}
 }
 
-// createForUpload makes the file over the old one, in one call, so that no other client finds the name
-// missing. No delete or rename here runs in between, of the file or of a directory above it: the name
-// would be another file's.
-func (file *FileINode) createForUpload(operation string) (HdfsWriter, error) {
-	file.nameMutex.Lock()
-	defer file.nameMutex.Unlock()
-	if file.unlinked.Load() {
-		return nil, syscall.ENOENT
-	}
-	defer file.holdPath()()
-	absPath, cached := file.AbsolutePath(), file.attrs()
-	w, err := file.FileSystem.getDFSConnector().CreateFileWithGroup(absPath, cached.Mode, true, cached.DFSGroupName)
-	if err != syscall.EPERM {
-		return w, err
-	}
-	// HopsFS asks for write access to a file that it overwrites, which mode 444 does not give, and for
-	// a delete only to the folder.
-	if err := file.FileSystem.getDFSConnector().Remove(absPath); err != nil {
-		logger.Warn("Unable to delete the file during flush.", file.logInfo(logger.Fields{Operation: operation, Error: err}))
-	}
-	return file.FileSystem.getDFSConnector().CreateFileWithGroup(absPath, cached.Mode, true, cached.DFSGroupName)
-}
-
 // Single flush attempt to DFS
 // Lock order: dataMutex (3) held by caller → fileHandleMutex (1)
-func (file *FileINode) flushAttempt(operation string) error {
+func (file *FileINode) flushAttempt(operation string) (err error) {
 	file.lockFileHandles()
 	lrwfp, ok := file.fileProxy.(*LocalRWFileProxy)
 	if !ok {
@@ -473,20 +464,27 @@ func (file *FileINode) flushAttempt(operation string) error {
 	// If we have a pending writer from initial file creation, reuse it directly.
 	// This avoids the redundant Close+Remove+Recreate cycle for new files.
 	var w HdfsWriter
+	var hidden *hiddenUpload // nil: the file is new and has its name already
 	if file.pendingDFSWriter != nil {
 		w = file.pendingDFSWriter
 		file.pendingDFSWriter = nil
 		logger.Info("Reusing pending DFS writer from file creation", file.logInfo(logger.Fields{Operation: operation}))
 	} else {
 		var createErr error
-		if w, createErr = file.createForUpload(operation); createErr != nil {
+		if hidden, w, createErr = file.createHidden(); createErr != nil {
 			logger.Error("Error creating file in DFS", file.logInfo(logger.Fields{Operation: operation, Error: createErr}))
 			return createErr
 		}
+		defer func() {
+			if err != nil {
+				err = uploadGone(err)
+				file.removeHidden(hidden, err)
+			}
+		}()
 	}
 
 	//open the file for reading and upload to DFS
-	err := lrwfp.SeekToStart()
+	err = lrwfp.SeekToStart()
 	if err != nil {
 		logger.Error("Unable to seek to the beginning of the temp file", file.logInfo(logger.Fields{Operation: operation, Error: err}))
 		return err
@@ -532,6 +530,12 @@ func (file *FileINode) flushAttempt(operation string) error {
 	if err != nil {
 		logger.Error("Failed to close file in DFS", file.logInfo(logger.Fields{Operation: operation, Error: err}))
 		return err
+	}
+	if hidden != nil {
+		if err = file.takeName(hidden, w); err != nil {
+			logger.Error("The saved file did not take its name", file.logInfo(logger.Fields{Operation: operation, From: hidden.path(), Error: err}))
+			return err
+		}
 	}
 
 	uploadDuration := time.Since(uploadStartTime)

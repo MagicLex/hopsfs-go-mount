@@ -53,6 +53,10 @@ func (e *openEnv) writeLocal(name, content string) {
 }
 
 func withOpenEnv(t *testing.T, fn func(t *testing.T, e *openEnv)) {
+	withOpenEnvFS(t, func(t *testing.T, e *openEnv, _ *FileSystem) { fn(t, e) })
+}
+
+func withOpenEnvFS(t *testing.T, fn func(t *testing.T, e *openEnv, filesystem *FileSystem)) {
 	// HOPSFS_TEST_DIR: a HopsFS directory the test user may write, when that is not the root.
 	base := "/" + strings.Trim(os.Getenv("HOPSFS_TEST_DIR"), "/")
 	require.NoError(t, InitConnectionUser())
@@ -65,8 +69,8 @@ func withOpenEnv(t *testing.T, fn func(t *testing.T, e *openEnv)) {
 	dir := path.Join(base, fmt.Sprintf("unlinked-%d", time.Now().UnixNano()))
 	require.NoError(t, ext.Mkdir(dir, 0755))
 	t.Cleanup(func() { ext.RemoveAll(dir) })
-	withMount(t, base, false, func(mnt string, _ HdfsAccessor) {
-		fn(t, &openEnv{t: t, mnt: path.Join(mnt, path.Base(dir)), dir: dir, ext: ext})
+	withMountAndPrefixesFS(t, base, false, []string{"*"}, func(mnt string, _ HdfsAccessor, filesystem *FileSystem) {
+		fn(t, &openEnv{t: t, mnt: path.Join(mnt, path.Base(dir)), dir: dir, ext: ext}, filesystem)
 	})
 }
 

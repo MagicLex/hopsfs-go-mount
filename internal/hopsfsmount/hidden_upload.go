@@ -1,0 +1,249 @@
+// Copyright (c) Hopsworks AB. All rights reserved.
+// Licensed under the MIT license. See LICENSE file in the project root for details.
+
+package hopsfsmount
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"fmt"
+	"path"
+	"regexp"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"github.com/colinmarc/hdfs/v2"
+	"hopsworks.ai/hopsfsmount/internal/hopsfsmount/logger"
+)
+
+// A save over a file that HopsFS has goes to a hidden file in the same folder, which takes the file's
+// name at the end. A save that is refused, cut or killed halfway leaves the old file as it was, and
+// other clients read the old file until the new one is whole.
+//
+// A mount that is killed leaves its hidden file on HopsFS, where the quota counts it. Listings hide such
+// files and delete those that no mount writes any more. So does an rmdir that HopsFS refuses for them
+// alone, and a save that the quota refuses. To delete one that a living mount still writes costs that
+// mount an attempt of its save, and no saved byte.
+
+// A living mount has a few calls between the close of its hidden file and the rename. The time is that
+// of HopsFS against this machine's clock.
+const hiddenUploadAge = 15 * time.Minute
+
+const hiddenUploadChecks = 16 // files of one listing that are asked for
+
+// The names are those of a sandbox's uploads (sandbox/hopsfs-mount.py of Hopsable): 16 digits of the hash
+// of the file's name, 8 more, and the mount's own tag, a UUID or 12 digits.
+var hiddenUploadName = regexp.MustCompile(`^\.hopsfs-[0-9a-f]{24}-(?:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|[0-9a-f]{12})$`)
+
+func isHiddenUpload(a Attrs) bool { return a.Mode.IsRegular() && hiddenUploadName.MatchString(a.Name) }
+
+var mountTag = sync.OnceValue(func() string {
+	tag := make([]byte, 6)
+	rand.Read(tag)
+	return fmt.Sprintf("%x", tag)
+})
+
+var savedNodes atomic.Uint32
+
+// hiddenPrefix begins the names of the hidden files for the file called name, of every mount.
+func hiddenPrefix(name string) string {
+	sum := sha256.Sum256([]byte(name))
+	return fmt.Sprintf(".hopsfs-%x", sum[:8])
+}
+
+// hiddenUpload is the file that one save writes.
+type hiddenUpload struct {
+	folder Pather // as the mount knows it: a rename of the folder here takes the file along
+	name   string
+}
+
+func (h *hiddenUpload) path() string { return path.Join(h.folder.AbsolutePath(), h.name) }
+
+// createHidden makes the hidden file of this file's next save. Its name has a number of the node, as
+// two files here can have one name while they are saved: one that was renamed, and the next one. An
+// attempt writes over what the one before could not delete.
+// Must be called with dataMutex held
+func (file *FileINode) createHidden() (*hiddenUpload, HdfsWriter, error) {
+	file.nameMutex.Lock()
+	defer file.nameMutex.Unlock()
+	if file.unlinked.Load() {
+		return nil, nil, syscall.ENOENT
+	}
+	defer file.holdPath()()
+	if file.saveNumber == 0 {
+		file.saveNumber = savedNodes.Add(1)
+	}
+	name, folder := file.nameAndParent()
+	h, cached := &hiddenUpload{folder: folder, name: fmt.Sprintf("%s%08x-%s", hiddenPrefix(name), file.saveNumber, mountTag())}, file.attrs()
+	create := func() (HdfsWriter, error) {
+		return file.FileSystem.getDFSConnector().CreateFileWithGroup(h.path(), cached.Mode, true, cached.DFSGroupName)
+	}
+	w, err := create()
+	if err == syscall.EPERM && file.FileSystem.getDFSConnector().Remove(h.path()) == nil {
+		w, err = create() // one of mode 444 was left: HopsFS overwrites none that its owner may not write
+	}
+	return h, w, err
+}
+
+// takeName gives the hidden file that w has ended the file's name, which may have changed since the
+// upload began. Must be called with dataMutex held
+func (file *FileINode) takeName(h *hiddenUpload, w HdfsWriter) error {
+	file.nameMutex.Lock()
+	defer file.nameMutex.Unlock()
+	if file.unlinked.Load() {
+		return syscall.ENOENT
+	}
+	defer file.holdPath()()
+	connector := file.FileSystem.getDFSConnector
+	if _, folder := file.nameAndParent(); folder != h.folder {
+		// The file went to another folder, so nothing holds the first one, and its path may be another's.
+		if a, err := connector().Stat(h.path()); err != nil {
+			return uploadGone(err)
+		} else if a.FileID != w.FileID() {
+			return uploadGone(syscall.ENOENT)
+		}
+	}
+	name := file.AbsolutePath()
+	err := connector().Rename2(h.path(), name, hdfs.RENAME_OPTION_NONE)
+	if err == nil {
+		return nil
+	}
+	if landed, statErr := connector().Stat(name); statErr == nil && landed.FileID == w.FileID() {
+		return nil // HopsFS made the rename and its answer was lost
+	}
+	return uploadGone(err)
+}
+
+// uploadGone has the save start again when its hidden file is gone, as after another client's rename of
+// the folder. When the folder itself is gone, the next create says so.
+func uploadGone(err error) error {
+	if err == syscall.ENOENT {
+		return syscall.EBUSY
+	}
+	return err
+}
+
+// removeHidden deletes the hidden file of a save that failed with cause. HopsFS is not asked when it did
+// not answer the save: the next attempt writes over the file, or a listing deletes it one day.
+func (file *FileINode) removeHidden(h *hiddenUpload, cause error) {
+	if !IsSuccessOrNonRetriableError(cause) && needsReconnect(cause) {
+		return
+	}
+	if err := file.FileSystem.getDFSConnector().Remove(h.path()); err != nil && err != syscall.ENOENT {
+		logger.Warn("The hidden file of a failed save stays", file.logInfo(logger.Fields{Operation: Flush, To: h.path(), Error: err}))
+	}
+}
+
+// removeLeft deletes the hidden files among entries of the folder dir that mounts left: they are closed
+// and older than hiddenUploadAge. One of a killed mount is open until HopsFS ends its lease, an hour
+// later at most. It returns how many are gone.
+func (filesystem *FileSystem) removeLeft(dir string, entries []Attrs) (gone int) {
+	connector, checks := filesystem.getDFSConnector, 0
+	for _, a := range entries {
+		if !isHiddenUpload(a) || filesystem.Clock.Now().Sub(a.Mtime) < hiddenUploadAge {
+			continue
+		}
+		if checks++; checks > hiddenUploadChecks {
+			break
+		}
+		open, err := connector().UnderConstruction(path.Join(dir, a.Name))
+		if err == nil && !open && filesystem.removeHiddenFile(dir, a) || err == syscall.ENOENT {
+			gone++
+		}
+	}
+	return gone
+}
+
+// removeHiddenFile deletes a hidden file of another mount, when it is still the one that was listed:
+// HopsFS deletes by name, and a mount uses a name again.
+func (filesystem *FileSystem) removeHiddenFile(dir string, a Attrs) bool {
+	p := path.Join(dir, a.Name)
+	current, err := filesystem.getDFSConnector().Stat(p)
+	if err == nil {
+		if current.FileID != a.FileID {
+			return false
+		}
+		err = filesystem.getDFSConnector().Remove(p)
+	}
+	if err != nil && err != syscall.ENOENT {
+		logger.Warn("The hidden file of another mount stays", logger.Fields{Operation: Remove, Path: p, Error: err})
+		return false
+	}
+	logger.Info("Deleted the hidden file of another mount", logger.Fields{Operation: Remove, Path: p, FileSize: a.Size})
+	return true
+}
+
+// hasVisibleChild tells from what the mount knows that the directory holds something other than hidden
+// files, without a listing: git asks to delete a folder after each file that it deletes there. A child
+// whose attributes have expired may be gone, so HopsFS is asked for one of those. dir may be nil.
+func (dir *DirINode) hasVisibleChild() bool {
+	if dir == nil {
+		return false
+	}
+	now, older := dir.FileSystem.Clock.Now(), ""
+	dir.lockChildrenMutex()
+	for name, node := range dir.children {
+		var a Attrs
+		switch n := node.(type) {
+		case *FileINode:
+			a = n.attrs()
+		case *DirINode:
+			a = n.attrs()
+		}
+		if nodeIsDead(node) || hiddenUploadName.MatchString(name) {
+			continue
+		}
+		if older = name; a.Expires.After(now) {
+			dir.unlockChildrenMutex()
+			return true
+		}
+	}
+	dir.unlockChildrenMutex()
+	if older == "" {
+		return false
+	}
+	_, err := dir.FileSystem.getDFSConnector().Stat(dir.AbsolutePathForChild(older))
+	return err == nil
+}
+
+// emptyOfHidden deletes what mounts left in the folder dir when it holds nothing else, and tells whether
+// it is empty now.
+func (filesystem *FileSystem) emptyOfHidden(dir string) bool {
+	entries, err := filesystem.getDFSConnector().ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	for _, a := range entries {
+		if !isHiddenUpload(a) {
+			return false
+		}
+	}
+	return filesystem.removeLeft(dir, entries) == len(entries)
+}
+
+// makeRoom deletes hidden files beside a file whose save the quota refused, and tells whether there were
+// any: what mounts left, and those of other mounts for this same file, whatever their age. A pod that is
+// killed in a save and starts again finds its own there, and HopsFS holds it open for up to an hour.
+// Must be called with dataMutex held
+func (file *FileINode) makeRoom() bool {
+	name, folder := file.nameAndParent()
+	dir := folder.AbsolutePath()
+	entries, err := file.FileSystem.getDFSConnector().ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	gone, others := 0, entries[:0]
+	for _, a := range entries {
+		if isHiddenUpload(a) && strings.HasPrefix(a.Name, hiddenPrefix(name)) && !strings.HasSuffix(a.Name, "-"+mountTag()) {
+			if file.FileSystem.removeHiddenFile(dir, a) {
+				gone++
+			}
+			continue
+		}
+		others = append(others, a)
+	}
+	return gone+file.FileSystem.removeLeft(dir, others) > 0
+}
