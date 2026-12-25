@@ -29,7 +29,6 @@ var _ fs.Node = (*FileHandle)(nil)
 var _ fs.HandleReader = (*FileHandle)(nil)
 var _ fs.HandleReleaser = (*FileHandle)(nil)
 var _ fs.HandleWriter = (*FileHandle)(nil)
-var _ fs.NodeFsyncer = (*FileHandle)(nil)
 var _ fs.HandleFlusher = (*FileHandle)(nil)
 var _ fs.HandlePoller = (*FileHandle)(nil)
 
@@ -172,20 +171,6 @@ func (fh *FileHandle) Flush(ctx context.Context, req *fuse.FlushRequest) error {
 	fh.File.lockData()
 	defer fh.File.unlockData()
 	return fh.tellWriter(fh.File.flushToDFS(Flush))
-}
-
-// Responds to the FUSE Fsync request
-// Lock order: dataMutex (3) → fileHandleMutex (1) via flushToDFS
-func (fh *FileHandle) Fsync(ctx context.Context, req *fuse.FsyncRequest) error {
-	// If delaySyncUntilClose is enabled, skip fsync until file close
-	if fh.File.FileSystem.DelaySyncUntilClose {
-		logger.Debug("Fsync deferred until close", fh.logInfo(logger.Fields{Operation: Fsync}))
-		return nil
-	}
-
-	fh.File.lockData()
-	defer fh.File.unlockData()
-	return fh.tellWriter(fh.File.flushToDFS(Fsync))
 }
 
 // Closes the handle
