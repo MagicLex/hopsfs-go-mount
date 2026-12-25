@@ -46,6 +46,7 @@ type FileSystem struct {
 	tracker                   *nodeTracker        // which nodes the kernel holds, and removal of the others
 	invalidateAttr            func(fs.Node) error // tells the kernel that a node's attributes have changed, nil when not served
 	invalidateData            func(fs.Node) error // has it drop the node's pages too, and waits for those in use
+	joinMutex                 sync.Mutex          // held while another client's version is fetched to be joined, so one at a time; taken after a file's dataMutex and before its fileHandleMutex
 	root                      *DirINode           // the root the server walks; the control socket walks the same tree
 	rootOnce                  sync.Once
 	drains                    atomic.Uint64 // raised by each drain: no "not found" from before it holds

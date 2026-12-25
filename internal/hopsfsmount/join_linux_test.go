@@ -7,16 +7,19 @@ package hopsfsmount
 // mount with write-behind against a real HopsFS (NAMENODE_ADDRESS, HOPSFS_TEST_DIR).
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"path"
 	"strings"
 	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/colinmarc/hdfs/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -471,6 +474,188 @@ func TestAConflictFileIsNoPartOfATable(t *testing.T) {
 				}
 				require.Len(t, names, 1)
 				assert.Equal(t, hidden, strings.HasPrefix(names[0], "_part-0.conflict-"), names[0])
+			})
+		})
+	}
+}
+
+// Our first row is on HopsFS. Another client saves from an older copy, which does not hold it. That row
+// is in no other place, so the logs are not joined.
+func TestARowThatWasSavedIsNeverLost(t *testing.T) {
+	held(t, func(t *testing.T, e *wbEnv, size int) {
+		first := strings.Repeat("o", size) + "\n"
+		e.writeRemote("log", first)
+		f := e.appender("log")
+		defer f.Close()
+		e.add(f, "a\n")
+		require.NoError(t, f.Sync())
+		e.replaceRemote("log", first+"b\n")
+		e.add(f, "c\n")
+		assert.Error(t, f.Sync())
+		same(t, first+"b\n", e.readRemote("log"), "their log")
+		made := e.conflictFiles("log")
+		require.Len(t, made, 1)
+		same(t, first+"a\nc\n", e.readRemote(made[0]), "our version")
+	})
+}
+
+// lostSave runs the rename of the next save and loses the answer. Then HopsFS is away, or a third client
+// has saved the file at once.
+type lostSave struct {
+	HdfsAccessor
+	armed, away *atomic.Bool
+	after       func()
+}
+
+var errAway = &connectionFailure{sent: true, err: errors.New("the connection ended before the answer")}
+
+func (l lostSave) Rename2(oldPath, newPath string, options hdfs.RenameOptions) error {
+	err := l.HdfsAccessor.Rename2(oldPath, newPath, options)
+	if err == nil && strings.HasPrefix(path.Base(oldPath), ".hopsfs-") && l.armed.CompareAndSwap(true, false) {
+		l.after()
+		return errAway
+	}
+	return err
+}
+
+func (l lostSave) Stat(p string) (Attrs, error) {
+	if l.away.Load() {
+		return Attrs{}, errAway
+	}
+	return l.HdfsAccessor.Stat(p)
+}
+
+func TestASaveWhoseAnswerIsLostWritesNoRowTwice(t *testing.T) {
+	for _, isNew := range []bool{false, true} {
+		for _, third := range []bool{false, true} {
+			for _, opened := range []bool{false, true} {
+				t.Run(fmt.Sprintf("new=%v third client=%v opened between=%v", isNew, third, opened), func(t *testing.T) {
+					held(t, func(t *testing.T, e *wbEnv, size int) {
+						if isNew && size != 4096 {
+							t.Skip("a new file has one size")
+						}
+						first := ""
+						if !isNew {
+							first = strings.Repeat("o", size) + "\n"
+							e.writeRemote("log", first)
+						}
+						var armed, away atomic.Bool
+						theirs := first + "ours 1\ntheirs\n"
+						e.swapConnector(func(real HdfsAccessor) HdfsAccessor {
+							return lostSave{real, &armed, &away, func() {
+								if third {
+									e.replaceRemote("log", theirs)
+								} else {
+									away.Store(true)
+								}
+							}}
+						})
+						f := e.appender("log")
+						defer f.Close()
+						e.add(f, "ours 1\n")
+						armed.Store(true)
+						assert.Error(t, f.Sync())
+						away.Store(false)
+						if opened {
+							anOpenAsksAgain()
+							os.ReadFile(e.local("log"))
+						}
+						e.add(f, "ours 2\n")
+						f.Sync()
+						err := f.Sync()
+						if third {
+							assert.Error(t, err)
+							same(t, theirs, e.readRemote("log"), "their log")
+							made := e.conflictFiles("log")
+							require.Len(t, made, 1)
+							same(t, first+"ours 1\nours 2\n", e.readRemote(made[0]), "our version")
+							return
+						}
+						require.NoError(t, err)
+						same(t, first+"ours 1\nours 2\n", e.readRemote("log"), "the log")
+						assert.Empty(t, e.conflictFiles("log"))
+					})
+				})
+			}
+		}
+	}
+}
+
+func TestAVersionThatCannotBeReadIsAConflict(t *testing.T) {
+	held(t, func(t *testing.T, e *wbEnv, size int) {
+		first := strings.Repeat("o", size)
+		e.writeRemote("log", first)
+		f := e.appender("log")
+		defer f.Close()
+		e.add(f, "our row\n")
+		e.writeRemote("theirs", first+"their row\n")
+		require.NoError(t, e.ext.Chmod(e.remote("theirs"), 0200))
+		require.NoError(t, e.ext.Rename(e.remote("theirs"), e.remote("log")))
+		assert.Error(t, f.Sync())
+		made := e.conflictFiles("log")
+		require.Len(t, made, 1)
+		same(t, first+"our row\n", e.readRemote(made[0]), "our version")
+	})
+}
+
+// Somebody has joined the two versions by hand in the conflict file. The program that still holds the
+// file saves once more, and that work stays.
+func TestAnEditedConflictFileStays(t *testing.T) {
+	held(t, func(t *testing.T, e *wbEnv, size int) {
+		old := strings.Repeat("o", size)
+		e.writeRemote("f", old)
+		f, err := os.OpenFile(e.local("f"), os.O_RDWR, 0)
+		require.NoError(t, err)
+		defer f.Close()
+		_, err = f.WriteAt([]byte("ONE"), 0)
+		require.NoError(t, err)
+		e.replaceRemote("f", old+"theirs")
+		require.Error(t, f.Sync())
+		made := e.conflictFiles("f")
+		require.Len(t, made, 1)
+		e.replaceRemote(made[0], "joined by hand")
+		_, err = f.WriteAt([]byte("TWO"), 0)
+		require.NoError(t, err)
+		require.Error(t, f.Sync())
+		assert.Equal(t, "joined by hand", e.readRemote(made[0]))
+		all := e.conflictFiles("f")
+		require.Len(t, all, 2)
+		for _, name := range all {
+			if name != made[0] {
+				same(t, "TWO"+old[3:], e.readRemote(name), "our version")
+			}
+		}
+	})
+}
+
+// A program opened a large file to append, and another client replaced it before the first row. The row
+// goes behind the new file when nobody else holds the old one here.
+func TestAFirstAppendAfterAnotherClientsSave(t *testing.T) {
+	for _, beside := range []bool{false, true} {
+		t.Run(fmt.Sprintf("reader=%v", beside), func(t *testing.T) {
+			withoutStagingCopies(t, false, func(t *testing.T, e *wbEnv) {
+				if e.fs.WB == nil {
+					t.Skip("the save without write-behind has no check")
+				}
+				e.writeRemote("log", strings.Repeat("o", inBlocks))
+				if beside {
+					r, err := os.Open(e.local("log"))
+					require.NoError(t, err)
+					defer r.Close()
+				}
+				f := e.appender("log")
+				defer f.Close()
+				theirs := strings.Repeat("s", inBlocks+9)
+				e.replaceRemote("log", theirs)
+				_, err := f.WriteString("our row\n")
+				if beside {
+					assert.ErrorIs(t, err, syscall.ESTALE)
+					same(t, theirs, e.readRemote("log"), "their log")
+					return
+				}
+				require.NoError(t, err)
+				require.NoError(t, f.Sync())
+				same(t, theirs+"our row\n", e.readRemote("log"), "the log")
 			})
 		})
 	}

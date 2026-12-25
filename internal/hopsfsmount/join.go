@@ -19,9 +19,10 @@ import (
 // A program that keeps a file open and only adds rows to it, such as a log, and another client that
 // saves the same file: both sides' rows stay. The mount takes the other client's version as its local
 // copy and puts the rows that are not on HopsFS yet behind it. It does so only where no program here
-// loses its footing: every handle that can write was opened to append, since another one may hold
-// pages of the file in its memory, as a database does; and where a handle can read, their version has to
-// begin with what the copy had from HopsFS. Else the save is a conflict, and both versions stay.
+// loses its footing, as every handle that can write was opened to append: another one may hold pages of
+// the file in its memory, as a database does. And only where their version begins with what the copy has
+// on HopsFS, so that no row saved here before is missing in it and no reader finds other bytes. Else the
+// save is a conflict, and both versions stay.
 
 // joinMaxBytes is the largest version that is joined: the whole file is fetched for it, and saved again.
 var joinMaxBytes uint64 = 64 << 20 // a variable for the tests
@@ -51,11 +52,13 @@ func (file *FileINode) setLocalCopy(stagingFile *os.File) error {
 // Caller holds dataMutex.
 func (file *FileINode) join(p string, lrwfp *LocalRWFileProxy) (Attrs, error) {
 	file.lockFileHandles()
-	appenders, readers := file.holders()
+	appenders := file.onlyAppenders()
 	file.unlockFileHandles()
 	if file.edited || !appenders {
 		return Attrs{}, errNotJoined
 	}
+	file.FileSystem.joinMutex.Lock()
+	defer file.FileSystem.joinMutex.Unlock()
 	reader, err := file.FileSystem.getDFSConnector().OpenRead(p)
 	if err != nil {
 		return Attrs{}, err
@@ -81,7 +84,7 @@ func (file *FileINode) join(p string, lrwfp *LocalRWFileProxy) (Attrs, error) {
 		return Attrs{}, err
 	}
 	n, err := copyWhole(joined, reader)
-	if err == nil && readers {
+	if err == nil {
 		err = beginsWith(joined, lrwfp.localFile, file.onHopsFS)
 	}
 	if err == nil {
@@ -93,7 +96,7 @@ func (file *FileINode) join(p string, lrwfp *LocalRWFileProxy) (Attrs, error) {
 	}
 
 	file.lockFileHandles()
-	if a, r := file.holders(); !a || r && !readers { // opened since
+	if !file.onlyAppenders() { // one was opened since
 		file.unlockFileHandles()
 		joined.Close()
 		return Attrs{}, errNotJoined
@@ -121,15 +124,14 @@ func (file *FileINode) join(p string, lrwfp *LocalRWFileProxy) (Attrs, error) {
 	return theirs, nil
 }
 
-// holders tells whether every handle that can write was opened to append, and whether one can read.
-// Caller holds fileHandleMutex.
-func (file *FileINode) holders() (appenders, readers bool) {
-	appenders = true
+// onlyAppenders: every handle that can write was opened to append. Caller holds fileHandleMutex.
+func (file *FileINode) onlyAppenders() bool {
 	for _, h := range file.activeHandles {
-		appenders = appenders && (h.fileFlags.IsReadOnly() || h.fileFlags&fuse.OpenAppend != 0)
-		readers = readers || !h.fileFlags.IsWriteOnly()
+		if !h.fileFlags.IsReadOnly() && h.fileFlags&fuse.OpenAppend == 0 {
+			return false
+		}
 	}
-	return appenders, readers
+	return true
 }
 
 // beginsWith is errNotJoined unless the first n bytes of both are the same.
@@ -166,6 +168,48 @@ func (wb *WriteBehind) joined(p string, file *FileINode, theirs Attrs, size int6
 	}
 }
 
+// inDoubt: a save of p was sent to HopsFS, and nobody knows whether it ran.
+func (wb *WriteBehind) inDoubt(p string) bool {
+	wb.mu.Lock()
+	defer wb.mu.Unlock()
+	e, ok := wb.entries[p]
+	return ok && e.doubt != nil
+}
+
+// settleDoubt looks for the version whose rename may have run. When the path holds it, that save has
+// landed. When the path still has the base, it has not. With a third version there our rows may be in it
+// or not, so nothing is joined, and the conflict file takes ours. Caller holds file.dataMutex.
+func (wb *WriteBehind) settleDoubt(e *wbEntry, p string, base *Attrs) (*Attrs, error) {
+	doubt, file := e.doubt, e.file
+	if doubt == nil {
+		return base, nil
+	}
+	current, err := wb.fs.getDFSConnector().Stat(p)
+	if err != nil && err != syscall.ENOENT {
+		return base, err
+	}
+	switch {
+	case err == nil && sameVersion(current, *doubt):
+		base = doubt
+		file.lockFileHandles()
+		file.loadedBase = doubt
+		file.unlockFileHandles()
+		file.onHopsFS = int64(doubt.Size)
+	case err == nil && (base == nil || !sameVersion(current, *base)):
+		file.edited = true
+	}
+	wb.mu.Lock()
+	e.doubt, e.base = nil, base
+	wb.mu.Unlock()
+	return base, nil
+}
+
+// hopsFSAway reports an error that says nothing of the file: the same call may pass at the next save.
+func hopsFSAway(err error) bool {
+	var cf *connectionFailure
+	return errors.As(err, &cf) || err == syscall.EBUSY
+}
+
 // joinBesideWriter runs before an open of a file that a program here holds for writing: when another
 // client has saved it, and the program has only added rows, the shared copy takes that version first. At
 // most one status every CacheAttrsTimeDuration, and none while an upload or a write of the file runs.
@@ -174,10 +218,9 @@ func (file *FileINode) joinBesideWriter() {
 	file.lockFileHandles()
 	lrwfp, local := file.fileProxy.(*LocalRWFileProxy)
 	now := file.FileSystem.Clock.Now()
-	appenders, _ := file.holders()
-	due := local && appenders && file.heldForWriting() && now.After(file.sharedUntil)
+	due := local && file.onlyAppenders() && file.heldForWriting() && now.After(file.sharedUntil)
 	file.unlockFileHandles()
-	if !due || file.unlinked.Load() || !file.dataMutex.TryLock() {
+	if !due || file.FileSystem.WB == nil || file.unlinked.Load() || !file.dataMutex.TryLock() {
 		return
 	}
 	defer file.unlockData()
@@ -188,6 +231,9 @@ func (file *FileINode) joinBesideWriter() {
 		return
 	}
 	p := file.AbsolutePath()
+	if file.FileSystem.WB.inDoubt(p) {
+		return // the version there may be our own: the next save finds out
+	}
 	current, err := file.FileSystem.getDFSConnector().Stat(p)
 	if err != nil {
 		return // the open itself, or the next save, deals with it

@@ -79,6 +79,8 @@ type wbEntry struct {
 	err          error
 	reported     bool
 	conflictPath string
+	conflict     Attrs  // the version that this entry wrote there
+	doubt        *Attrs // a version whose rename to path was sent and not answered; nil: none
 }
 
 // unresolved: the last upload failed or conflicted, and no later one landed.
@@ -464,8 +466,6 @@ func (wb *WriteBehind) publishGen(e *wbEntry, p string, base *Attrs, gen uint64,
 		if stagedMtime, err = file.stagedMtime(); err == nil {
 			file.onHopsFS, file.edited = int64(tuple.Size), false
 		}
-	} else if conflictPath != "" {
-		file.edited = true // the added rows are in the conflict file, and never in both
 	}
 
 	wb.mu.Lock()
@@ -536,6 +536,10 @@ var errTempGone = errors.New("the hidden upload file is gone")
 // base, or the conflict file our bytes went to, or the error. A rename of the file or a folder above it
 // may run meanwhile: then the content goes to the path the file has now.
 func (wb *WriteBehind) publish(e *wbEntry, p string, base *Attrs, gen uint64) (Attrs, string, error) {
+	base, err := wb.settleDoubt(e, p, base)
+	if err != nil {
+		return Attrs{}, "", err
+	}
 	joins := 0
 	for write := 1; ; write++ {
 		tuple, conflict, err := wb.publishOnce(e, p, base, gen, joins < joinsPerSave)
@@ -652,12 +656,14 @@ func (wb *WriteBehind) publishOnce(e *wbEntry, p string, base *Attrs, gen uint64
 			return wb.joinOrConflict(e, p, temp, tuple, gen, mayJoin && err == nil, lrwfp)
 		}
 		if err := wb.renameTemp(temp, p, tuple, hdfs.RENAME_OPTION_NONE); err != nil {
+			wb.doubts(e, tuple, err)
 			return Attrs{}, "", err
 		}
 		return tuple, "", nil
 	}
 
 	if err := wb.renameTemp(temp, p, tuple, hdfs.RENAME_NOREPLACE); err != nil {
+		wb.doubts(e, tuple, err)
 		// A retried rename whose first call landed answers "exists": then the path holds ours.
 		if err == syscall.EEXIST {
 			if current, statErr := wb.fs.getDFSConnector().Stat(p); statErr == nil && sameVersion(current, tuple) {
@@ -670,6 +676,16 @@ func (wb *WriteBehind) publishOnce(e *wbEntry, p string, base *Attrs, gen uint64
 	return tuple, "", nil
 }
 
+// doubts remembers a version whose rename failed in a way that leaves open whether it ran.
+func (wb *WriteBehind) doubts(e *wbEntry, tuple Attrs, err error) {
+	if !maybeRan(err) {
+		return
+	}
+	wb.mu.Lock()
+	defer wb.mu.Unlock()
+	e.doubt = &tuple
+}
+
 // joinOrConflict: another client saved the file. Rows added here go behind that version, and the save
 // starts again (errJoined). Any other change goes to the conflict file. Caller holds file.dataMutex.
 func (wb *WriteBehind) joinOrConflict(e *wbEntry, p, temp string, tuple Attrs, gen uint64, mayJoin bool, lrwfp *LocalRWFileProxy) (Attrs, string, error) {
@@ -678,7 +694,7 @@ func (wb *WriteBehind) joinOrConflict(e *wbEntry, p, temp string, tuple Attrs, g
 		if err == nil {
 			return Attrs{}, "", errJoined
 		}
-		if err != errNotJoined && err != syscall.EFBIG && err != syscall.ENOENT && err != syscall.ENOTSUP {
+		if hopsFSAway(err) {
 			return Attrs{}, "", err // tried again at the next save
 		}
 	}
@@ -702,13 +718,24 @@ func (wb *WriteBehind) renameTemp(temp, to string, tuple Attrs, options hdfs.Ren
 }
 
 func (wb *WriteBehind) toConflict(e *wbEntry, p, temp string, tuple Attrs, gen uint64) (Attrs, string, error) {
-	// A later save of the same change replaces its conflict file.
+	e.file.edited = true // the added rows are in the conflict file from here on, and never in both
+	// A later save of the same change replaces its conflict file, unless somebody has worked in it since.
 	conflict, options := e.conflictPath, hdfs.RenameOptions(hdfs.RENAME_OPTION_NONE)
+	if conflict != "" {
+		current, err := wb.fs.getDFSConnector().Stat(conflict)
+		if err != nil && err != syscall.ENOENT {
+			return Attrs{}, "", err
+		}
+		if err == syscall.ENOENT || !sameVersion(current, e.conflict) || wb.pending(conflict) {
+			conflict = ""
+		}
+	}
 	if conflict == "" {
 		suffix := fmt.Sprintf(".conflict-%s-%d", wb.fs.Clock.Now().UTC().Format("20060102T150405.000Z"), gen)
 		conflict, options = wb.conflictName(p, suffix), hdfs.RENAME_NOREPLACE
 	}
 	err := wb.renameTemp(temp, conflict, tuple, options)
+	e.conflictPath, e.conflict = conflict, tuple // also when the answer is lost: the next save looks there
 	e.file.conflictFileMade(conflict)
 	if err != nil {
 		return Attrs{}, "", fmt.Errorf("conflict on %s, and moving ours to %s failed: %w", p, conflict, err)
