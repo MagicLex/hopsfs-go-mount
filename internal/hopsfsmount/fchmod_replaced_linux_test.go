@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/colinmarc/hdfs/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -78,5 +79,34 @@ func TestAnFchmodOfTheProgramsOwnFileLands(t *testing.T) {
 			assert.Equal(t, mode, now.Mode().Perm(), "change %d", i)
 			assert.Equal(t, then.Unix(), now.ModTime().Unix(), "change %d", i)
 		}
+	})
+}
+
+// A program has the file open twice. While the upload of the one descriptor's close runs, the name has a
+// new id already, and the change through the other one is still for the program's own file.
+func TestAnFchmodDuringTheFilesOwnUploadLands(t *testing.T) {
+	withoutStagingCopies(t, true, func(t *testing.T, e *openEnv) {
+		content := strings.Repeat("o", 24<<20)
+		e.writeRemote("f", content)
+		before := e.fileID("f")
+		f, err := os.OpenFile(e.local("f"), os.O_RDWR, 0)
+		require.NoError(t, err)
+		defer f.Close()
+		second, err := os.OpenFile(e.local("f"), os.O_RDWR, 0)
+		require.NoError(t, err)
+		_, err = second.WriteAt([]byte("new"), 0)
+		require.NoError(t, err)
+		closed := make(chan error, 1)
+		go func() { closed <- second.Close() }()
+		require.Eventually(t, func() bool {
+			fi, err := e.ext.Stat(e.remote("f"))
+			return err == nil && fi.(*hdfs.FileInfo).FileId() != before
+		}, 20*time.Second, 5*time.Millisecond)
+		assert.NoError(t, f.Chmod(0600))
+		require.NoError(t, <-closed)
+		fi, err := e.ext.Stat(e.remote("f"))
+		require.NoError(t, err)
+		assert.Equal(t, os.FileMode(0600), fi.Mode().Perm())
+		assert.True(t, "new"+content[3:] == e.readRemote("f"))
 	})
 }

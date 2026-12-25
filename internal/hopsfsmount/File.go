@@ -584,7 +584,7 @@ func (file *FileINode) InvalidateMetadataCache() {
 }
 
 // Responds on FUSE Chmod request
-// Lock order: fileHandleMutex (1) alone for size change, fileMutex (2) alone for other attrs
+// Lock order: fileHandleMutex (1) alone for a size change; else dataMutex (3) → fileHandleMutex (1) for the check of the name, then fileMutex (2) alone
 func (file *FileINode) Setattr(ctx context.Context, req *fuse.SetattrRequest, resp *fuse.SetattrResponse) error {
 	logger.Debug("Setattr request received: ", logger.Fields{Operation: Setattr})
 
@@ -636,6 +636,15 @@ func (file *FileINode) Setattr(ctx context.Context, req *fuse.SetattrRequest, re
 		return err_out
 	}
 
+	if req.Valid.Mode() && req.Mode != file.attrs().Mode || req.Valid.Uid() || req.Valid.Gid() {
+		// Not inside setModeAndOwner: dataMutex and fileMutex are never nested.
+		file.lockData()
+		err := file.checkNameIsItsOwn()
+		file.unlockData()
+		if err != nil {
+			return err
+		}
+	}
 	if err := file.setModeAndOwner(req, resp); err != nil {
 		return err
 	}
@@ -647,11 +656,6 @@ func (file *FileINode) setModeAndOwner(req *fuse.SetattrRequest, resp *fuse.Seta
 	file.lockFile()
 	defer file.unlockFile()
 
-	if req.Valid.Mode() && req.Mode != file.attrs().Mode || req.Valid.Uid() || req.Valid.Gid() {
-		if err := file.checkNameIsItsOwn(); err != nil {
-			return err
-		}
-	}
 	path := file.AbsolutePath()
 
 	if req.Valid.Mode() || req.Valid.Uid() || req.Valid.Gid() {
@@ -1093,7 +1097,8 @@ func (file *FileINode) held() Attrs {
 // checkNameIsItsOwn is ESTALE when a handle holds the file and another client gave its name to another
 // file: HopsFS changes a mode, an owner or a time by name, so the change would go to that one. The kernel
 // looks the name up again for a change by name, and a program that has the file open gets the error.
-// Lock order: fileHandleMutex (1) alone
+// Caller holds dataMutex, as an upload does: it gives the name a new id before it ends.
+// Lock order: dataMutex (3) → fileHandleMutex (1)
 func (file *FileINode) checkNameIsItsOwn() error {
 	file.lockFileHandles()
 	defer file.unlockFileHandles()
