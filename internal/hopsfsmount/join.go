@@ -69,7 +69,7 @@ func (file *FileINode) setLocalCopy(stagingFile *os.File) error {
 		file.copyOf = version{}
 	}
 	file.onHopsFS, file.edited, file.conflictPath, file.untold, file.doubt = st.Size(), false, "", false, 0
-	file.cut, file.refused = false, false
+	file.cut, file.refused = false, span{}
 	return nil
 }
 

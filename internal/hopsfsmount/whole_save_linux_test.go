@@ -437,7 +437,7 @@ func TestASaveLandsOverAFileOfAnotherOwner(t *testing.T) {
 		var calls atomic.Int32
 		giveAway := func(at string) error {
 			if at == "closed" && calls.Add(1) == 1 {
-				superuser(t, "HOPSFS_TEST_DFS", "dfs", "-chown", "hdfs", e.remote("f"))
+				superuser(t, "HOPSFS_TEST_DFS", "dfs", "-chown", "hdfs", e.remote("f"))()
 				assert.Equal(t, []string{"f"}, names(t, e.mnt))
 			}
 			return nil

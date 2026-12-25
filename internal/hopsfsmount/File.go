@@ -71,7 +71,7 @@ type FileINode struct {
 	copyOf           version       // the version on HopsFS that the local copy is of; this and the next seven are set as loadedBase is
 	onHopsFS         int64         // the local copy's bytes up to here are in that version, and those behind it were added here
 	cut              bool          // a program made the file shorter than HopsFS has it, to write it anew
-	refused          bool          // and the quota refused one of those writes, so no save of it lands
+	refused          span          // the bytes of it that the quota refused and that are still missing, so no save of it lands
 	edited           bool          // the local copy has had another change than an append since
 	doubt            uint64        // the file of a save whose rename may have run, 0: none
 	joins            int           // of the save that runs
@@ -384,7 +384,7 @@ func (file *FileINode) flushToDFS(operation string) error {
 		return nil
 	}
 
-	if file.refused {
+	if !file.refused.empty() {
 		return syscall.EDQUOT // HopsFS keeps the file as it was: a cut version never replaces the whole one
 	}
 
