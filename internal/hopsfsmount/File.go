@@ -69,6 +69,8 @@ type FileINode struct {
 	saveNumber       uint32        // in the name of the hidden file that a save writes, 0 before the first one; protected by dataMutex
 	copyOf           version       // the version on HopsFS that the local copy is of; this and the next seven are set as loadedBase is
 	onHopsFS         int64         // the local copy's bytes up to here are in that version, and those behind it were added here
+	cut              bool          // a program made the file shorter than HopsFS has it, to write it anew
+	refused          bool          // and the quota refused one of those writes, so no save of it lands
 	edited           bool          // the local copy has had another change than an append since
 	doubt            uint64        // the file of a save whose rename may have run, 0: none
 	joins            int           // of the save that runs
@@ -159,7 +161,6 @@ func (file *FileINode) Attr(ctx context.Context, a *fuse.Attr) error {
 				// A file this mount knew has gone from the backend: the one
 				// ENOENT on a known file, so it is logged at the default level.
 				logger.Warn("Known file not found on backend", logger.Fields{Operation: GetattrFile, Path: file.AbsolutePath(), Error: err})
-				file.leaveFolder()
 				return syscall.ESTALE // see Open: a call by name looks the name up again
 			}
 			return err
@@ -373,6 +374,10 @@ func (file *FileINode) flushToDFS(operation string) error {
 		return nil
 	}
 
+	if file.refused {
+		return syscall.EDQUOT // HopsFS keeps the file as it was: a cut version never replaces the whole one
+	}
+
 	logger.Debug("Uploading to DFS", file.logInfo(logger.Fields{Operation: operation}))
 	defer file.InvalidateMetadataCache()
 
@@ -399,7 +404,7 @@ func (file *FileINode) flushToDFS(operation string) error {
 		}
 		if err == syscall.EDQUOT {
 			if !asked && file.makeRoom() {
-				file.FileSystem.quota.freed(file.FileSystem.Clock.Now())
+				file.FileSystem.quota.free(file.FileSystem.Clock.Now(), 0, 1) // the next answer has the bytes
 			}
 			if asked = true; file.waitForRoom(&waits) {
 				continue

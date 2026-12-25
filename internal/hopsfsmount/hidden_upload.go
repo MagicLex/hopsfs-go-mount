@@ -129,7 +129,9 @@ func (file *FileINode) takeName(h *hiddenUpload, w HdfsWriter) error {
 			return uploadGone(err)
 		} // else HopsFS made the rename and its answer was lost
 	}
-	file.FileSystem.quota.freed(file.FileSystem.Clock.Now()) // what the old file held
+	if file.copyOf.size > 0 { // what the old file held
+		file.FileSystem.quota.free(file.FileSystem.Clock.Now(), file.copyOf.size, 0)
+	}
 	return nil
 }
 

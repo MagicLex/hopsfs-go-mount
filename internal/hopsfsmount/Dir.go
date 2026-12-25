@@ -374,6 +374,10 @@ func (dir *DirINode) Remove(ctx context.Context, req *fuse.RemoveRequest) error 
 		file.nameMutex.Lock()
 		defer file.nameMutex.Unlock()
 	}
+	var size int64
+	if file != nil {
+		size = file.sizeOnHopsFS()
+	}
 	err := dir.FileSystem.getDFSConnector().Remove(targetPath)
 	if err == syscall.ENOTEMPTY {
 		sub, _ := dir.getChildInode(Remove, req.Name).(*DirINode)
@@ -383,7 +387,9 @@ func (dir *DirINode) Remove(ctx context.Context, req *fuse.RemoveRequest) error 
 	}
 	if err == nil {
 		dir.entriesChanged.Store(true)
-		dir.FileSystem.quota.freed(dir.FileSystem.Clock.Now())
+		if file != nil {
+			dir.FileSystem.quota.free(dir.FileSystem.Clock.Now(), size, 1)
+		}
 		if file != nil {
 			file.unlink(locked)
 		}
@@ -568,7 +574,7 @@ func (srcParent *DirINode) renameInt(operationName, oldName, newName string, dst
 	dstDir.entriesChanged.Store(true)
 	if replaced != nil {
 		replaced.unlink(replacedLocked)
-		srcParent.FileSystem.quota.freed(srcParent.FileSystem.Clock.Now())
+		srcParent.FileSystem.quota.free(srcParent.FileSystem.Clock.Now(), replaced.sizeOnHopsFS(), 1)
 	}
 
 	if StagingCache != nil {

@@ -69,13 +69,14 @@ func (file *FileINode) setLocalCopy(stagingFile *os.File) error {
 		file.copyOf = version{}
 	}
 	file.onHopsFS, file.edited, file.conflictPath, file.untold, file.doubt = st.Size(), false, "", false, 0
+	file.cut, file.refused = false, false
 	return nil
 }
 
 // savedAs records that the whole copy, written bytes, is on HopsFS as the file id. Caller holds dataMutex.
 func (file *FileINode) savedAs(id uint64, written uint64) {
 	file.copyOf = version{id, int64(written)}
-	file.onHopsFS, file.edited, file.conflictPath, file.doubt = int64(written), false, "", 0
+	file.onHopsFS, file.edited, file.cut, file.conflictPath, file.doubt = int64(written), false, false, "", 0
 }
 
 // hasOtherVersion reports whether the name holds another version than the copy is of, or none any more:
