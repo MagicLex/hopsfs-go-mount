@@ -26,11 +26,11 @@ var QuotaFolderDepth = 2
 
 const (
 	quotaKept     = 5 * time.Second
-	quotaKeptFar  = time.Minute     // more than a tenth of the space and of the names is free
-	quotaKeptNone = time.Hour       // without a quota HopsFS walks the whole tree to answer
-	quotaFresh    = time.Second     // an answer to refuse a call by is at most this old
-	quotaFirst    = 2 * time.Second // the first call of a mount waits so long for its answer
-	quotaCounted  = 5 * time.Second // HopsFS takes what a delete frees off the used space up to 3 s later
+	quotaKeptFar  = time.Minute      // more than a tenth of the space and of the names is free
+	quotaKeptNone = time.Hour        // without a quota HopsFS walks the whole tree to answer
+	quotaFresh    = time.Second      // an answer to refuse a call by is at most this old
+	quotaFirst    = 2 * time.Second  // the first call of a mount waits so long for its answer
+	quotaCounted  = 15 * time.Second // HopsFS takes what a delete frees off the used space 0.4 s later at the median, and later than 5 s when many clients write
 )
 
 // DirQuota is what HopsFS records for a folder. A negative quota is none.
