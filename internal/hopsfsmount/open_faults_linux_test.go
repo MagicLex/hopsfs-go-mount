@@ -520,13 +520,13 @@ func TestARefusedDeleteKeepsTheProgramsSave(t *testing.T) {
 		err = e.root.Remove(ctx, &fuse.RemoveRequest{Name: "f"})
 		require.NoError(e.t, e.ext.Chmod(e.dir, 0755))
 		assert.Equal(e.t, syscall.EPERM, err)
-		e.close(h)
-		same(e.t, "NEW"+strings.Repeat("o", size-3), e.onHopsFS("f"), "f on HopsFS")
+		e.conflicts(h, "f", "NEW"+strings.Repeat("o", size-3))
+		same(e.t, strings.Repeat("s", size), e.onHopsFS("f"), "f on HopsFS")
 	})
 }
 
-// Another client has the file open for writing, or was killed while it had. A save through the mount
-// lands at once, and does not wait for that client's lease.
+// Another client writes the file anew and has it open, or was killed while it had. A save through the
+// mount is in its conflict file at once, and does not wait for that client's lease.
 func TestASaveOverAFileThatAnotherClientHasOpen(t *testing.T) {
 	for _, killed := range []bool{false, true} {
 		t.Run(fmt.Sprintf("killed=%v", killed), func(t *testing.T) {
@@ -551,9 +551,8 @@ func TestASaveOverAFileThatAnotherClientHasOpen(t *testing.T) {
 				}
 
 				start := time.Now()
-				e.close(h)
-				assert.Less(e.t, time.Since(start), 5*time.Second, "the close")
-				same(e.t, "NEW"+strings.Repeat("o", size-3), e.onHopsFS("f"), "f on HopsFS")
+				e.conflicts(h, "f", "NEW"+strings.Repeat("o", size-3))
+				assert.Less(e.t, time.Since(start), 20*time.Second, "the close") // a lease ends after a minute
 			})
 		})
 	}
@@ -680,11 +679,9 @@ func TestARefusedCloseLeavesTheOtherOpenFiles(t *testing.T) {
 		a, b := e.create("a"), e.create("b")
 		require.NoError(e.t, e.write(a, content))
 		require.NoError(e.t, e.ext.Remove(path.Join(e.dir, "a")))
-		assert.NoError(e.t, a.Flush(ctx, &fuse.FlushRequest{}), "the close of a")
+		e.conflicts(a, "a", content) // the name does not come back
 		assert.NoError(e.t, b.Flush(ctx, &fuse.FlushRequest{}), "the close of b")
-		require.NoError(e.t, a.Release(ctx, &fuse.ReleaseRequest{}))
 		require.NoError(e.t, b.Release(ctx, &fuse.ReleaseRequest{}))
-		same(e.t, content, e.onHopsFS("a"), "a on HopsFS")
 		assert.Empty(e.t, e.onHopsFS("b"))
 	})
 }

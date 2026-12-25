@@ -23,6 +23,7 @@ func TestReadWriteFile(t *testing.T) {
 	fs, _ := NewFileSystem([]HdfsAccessor{hdfsAccessor}, "/", []string{"*"}, false, DelaySyncUntilClose, NewDefaultRetryPolicy(mockClock), mockClock)
 
 	hdfswriter := NewMockHdfsWriter(mockCtrl)
+	hdfswriter.EXPECT().FileID().Return(uint64(0)).AnyTimes()
 
 	hdfswriter.EXPECT().Close().Return(nil).AnyTimes()
 	hdfsAccessor.EXPECT().CreateFileWithGroup(fileName, gomock.Any(), gomock.Any(), gomock.Any()).Return(hdfswriter, nil).AnyTimes()
@@ -67,6 +68,7 @@ func TestFaultTolerantWriteFile(t *testing.T) {
 	fs, _ := NewFileSystem([]HdfsAccessor{hdfsAccessor}, "/", []string{"*"}, false, DelaySyncUntilClose, NewDefaultRetryPolicy(mockClock), mockClock)
 
 	hdfswriter := NewMockHdfsWriter(mockCtrl)
+	hdfswriter.EXPECT().FileID().Return(uint64(0)).AnyTimes()
 
 	hdfswriter.EXPECT().Close().Return(nil).AnyTimes()
 	hdfsAccessor.EXPECT().Stat(fileName).Return(Attrs{Name: fileName, Mode: os.FileMode(0757)}, nil).AnyTimes()
@@ -75,7 +77,6 @@ func TestFaultTolerantWriteFile(t *testing.T) {
 
 	hdfsAccessor.EXPECT().StatFs().Return(FsInfo{capacity: uint64(100), used: uint64(20), remaining: uint64(80)}, nil).AnyTimes()
 	hdfsAccessor.EXPECT().Remove("/testWriteFile_1").Return(nil).AnyTimes()
-	hdfswriter.EXPECT().FileID().Return(uint64(0)).AnyTimes()
 	hdfsAccessor.EXPECT().Rename2(gomock.Any(), fileName, gomock.Any()).Return(nil).AnyTimes()
 	hdfsAccessor.EXPECT().CreateFileWithGroup(gomock.Any(), os.FileMode(0757), gomock.Any(), gomock.Any()).DoAndReturn(func(path string,
 		mode os.FileMode, overwrite bool, groupname string) (HdfsWriter, error) {
@@ -113,6 +114,7 @@ func TestFaultTolerantWriteFile(t *testing.T) {
 	hdfsAccessor.EXPECT().Close().Return(nil).AnyTimes()
 	// New connection being established
 	newhdfswriter := NewMockHdfsWriter(mockCtrl)
+	newhdfswriter.EXPECT().FileID().Return(uint64(0)).AnyTimes()
 	newhdfswriter.EXPECT().Write(binaryData).Return(11, nil).AnyTimes()
 	newhdfswriter.EXPECT().Close().Return(nil).AnyTimes()
 	hdfswriter = newhdfswriter
@@ -224,13 +226,14 @@ func TestFlushKeepsTheClientOnASubtreeLock(t *testing.T) {
 	fs, _ := NewFileSystem([]HdfsAccessor{hdfsAccessor}, "/", []string{"*"}, false, DelaySyncUntilClose, NewDefaultRetryPolicy(mockClock), mockClock)
 
 	refused := NewMockHdfsWriter(mockCtrl)
+	refused.EXPECT().FileID().Return(uint64(0)).AnyTimes()
 	refused.EXPECT().Write(gomock.Any()).Return(11, nil).AnyTimes()
 	refused.EXPECT().Close().Return(syscall.EBUSY)
 	accepted := NewMockHdfsWriter(mockCtrl)
+	accepted.EXPECT().FileID().Return(uint64(0)).AnyTimes()
 	accepted.EXPECT().Write(gomock.Any()).Return(11, nil).AnyTimes()
 	accepted.EXPECT().Close().Return(nil).AnyTimes()
 	hdfsAccessor.EXPECT().CreateFileWithGroup(fileName, gomock.Any(), gomock.Any(), gomock.Any()).Return(refused, nil)
-	accepted.EXPECT().FileID().Return(uint64(0)).AnyTimes()
 	hdfsAccessor.EXPECT().CreateFileWithGroup(gomock.Not(fileName), gomock.Any(), gomock.Any(), gomock.Any()).Return(accepted, nil)
 	hdfsAccessor.EXPECT().Rename2(gomock.Not(fileName), fileName, gomock.Any()).Return(nil)
 	hdfsAccessor.EXPECT().Remove(fileName).Return(nil).AnyTimes()
@@ -267,6 +270,7 @@ func TestFlushFile(t *testing.T) {
 	readSeekCloser.EXPECT().Close().Return(nil).AnyTimes()
 
 	hdfswriter := NewMockHdfsWriter(mockCtrl)
+	hdfswriter.EXPECT().FileID().Return(uint64(0)).AnyTimes()
 	hdfswriter.EXPECT().Close().Return(nil).AnyTimes()
 	hdfsAccessor.EXPECT().StatFs().Return(FsInfo{capacity: uint64(100), used: uint64(20), remaining: uint64(80)}, nil).AnyTimes()
 	hdfsAccessor.EXPECT().Stat("/testWriteFile_2").Return(Attrs{Name: "testWriteFile_2"}, nil)

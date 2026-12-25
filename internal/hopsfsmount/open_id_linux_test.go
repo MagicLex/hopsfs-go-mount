@@ -195,6 +195,20 @@ func (e *nodeEnv) write(h *FileHandle, data string) error {
 	return h.Write(ctx, &fuse.WriteRequest{Data: []byte(data)}, &fuse.WriteResponse{})
 }
 
+// conflicts closes h, whose file another client has saved or deleted: the content goes to the conflict file.
+func (e *nodeEnv) conflicts(h *FileHandle, name, content string) {
+	assert.Equal(e.t, syscall.ESTALE, h.Flush(ctx, &fuse.FlushRequest{}), "the close of "+name)
+	require.NoError(e.t, h.Release(ctx, &fuse.ReleaseRequest{}))
+	var made []string
+	for _, found := range e.names() {
+		if strings.HasPrefix(found, name+".conflict-") {
+			made = append(made, found)
+		}
+	}
+	require.Len(e.t, made, 1)
+	same(e.t, content, e.onHopsFS(made[0]), made[0])
+}
+
 func (e *nodeEnv) close(h *FileHandle) {
 	require.NoError(e.t, h.Flush(ctx, &fuse.FlushRequest{}))
 	require.NoError(e.t, h.Release(ctx, &fuse.ReleaseRequest{}))

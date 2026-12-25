@@ -176,6 +176,7 @@ func TestDirectoryChangedThroughTheMountIsStatAgain(t *testing.T) {
 		}},
 		{"create", map[string]bool{"src": true}, func(t *testing.T, ctrl *gomock.Controller, hdfsAccessor *MockHdfsAccessor, src, dst *DirINode) {
 			hdfswriter := NewMockHdfsWriter(ctrl)
+			hdfswriter.EXPECT().FileID().Return(uint64(0)).AnyTimes()
 			hdfswriter.EXPECT().Close().Return(nil)
 			hdfsAccessor.EXPECT().CreateFileWithGroup("/src/f", gomock.Any(), false, gomock.Any()).Return(hdfswriter, nil)
 			hdfsAccessor.EXPECT().Stat("/src/f").Return(Attrs{Name: "f", Mode: 0644}, nil)
@@ -444,6 +445,7 @@ func TestNegativeCacheInvalidatedByCreate(t *testing.T) {
 
 	// Create the file - should invalidate the negative cache entry
 	hdfswriter := NewMockHdfsWriter(mockCtrl)
+	hdfswriter.EXPECT().FileID().Return(uint64(0)).AnyTimes()
 	hdfswriter.EXPECT().Close().Return(nil).AnyTimes()
 	hdfsAccessor.EXPECT().CreateFileWithGroup("/newfile", gomock.Any(), gomock.Any(), gomock.Any()).Return(hdfswriter, nil).AnyTimes()
 	hdfsAccessor.EXPECT().Stat("/newfile").Return(Attrs{Name: "newfile", Mode: 0644}, nil).AnyTimes()
@@ -513,6 +515,7 @@ func TestCreateOfANewFileClosesItsWriterWhenTheFinalStatFails(t *testing.T) {
 	file := root.(*DirINode).addOrUpdateChildInodeAttrs("unit_test", "newfile", Attrs{Name: "newfile", Mode: os.FileMode(0644)}).(*FileINode)
 
 	hdfswriter := NewMockHdfsWriter(mockCtrl)
+	hdfswriter.EXPECT().FileID().Return(uint64(0)).AnyTimes()
 	hdfswriter.EXPECT().Close().Return(nil)
 	hdfsAccessor.EXPECT().CreateFileWithGroup("/newfile", gomock.Any(), false, gomock.Any()).Return(hdfswriter, nil)
 	hdfsAccessor.EXPECT().Stat("/newfile").Return(Attrs{}, syscall.EIO)
@@ -539,6 +542,7 @@ func TestReleaseOfANewFileClosesItsWriterWhenNoFlushCame(t *testing.T) {
 	root, _ := fs.Root()
 
 	hdfswriter := NewMockHdfsWriter(mockCtrl)
+	hdfswriter.EXPECT().FileID().Return(uint64(0)).AnyTimes()
 	hdfswriter.EXPECT().Close().Return(nil)
 	hdfsAccessor.EXPECT().CreateFileWithGroup("/newfile", gomock.Any(), false, gomock.Any()).Return(hdfswriter, nil)
 	hdfsAccessor.EXPECT().Stat("/newfile").Return(Attrs{Name: "newfile", Mode: os.FileMode(0644)}, nil)

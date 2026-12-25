@@ -63,6 +63,7 @@ func openForWrite(t *testing.T, connector *MockHdfsAccessor, file *FileINode, pa
 // flush without a staging cache.
 func expectUpload(mockCtrl *gomock.Controller, connector *MockHdfsAccessor, path string, uploaded func()) {
 	writer := NewMockHdfsWriter(mockCtrl)
+	writer.EXPECT().FileID().Return(uint64(0)).AnyTimes()
 	writer.EXPECT().Write(gomock.Any()).DoAndReturn(func(p []byte) (int, error) { return len(p), nil }).AnyTimes()
 	writer.EXPECT().Close().DoAndReturn(func() error {
 		if uploaded != nil {
@@ -70,7 +71,6 @@ func expectUpload(mockCtrl *gomock.Controller, connector *MockHdfsAccessor, path
 		}
 		return nil
 	})
-	writer.EXPECT().FileID().Return(uint64(0)).AnyTimes()
 	connector.EXPECT().CreateFileWithGroup(gomock.Any(), gomock.Any(), true, gomock.Any()).Return(writer, nil)
 	connector.EXPECT().Rename2(gomock.Any(), path, gomock.Any()).Return(nil)
 }
