@@ -647,6 +647,11 @@ func (file *FileINode) setModeAndOwner(req *fuse.SetattrRequest, resp *fuse.Seta
 	file.lockFile()
 	defer file.unlockFile()
 
+	if req.Valid.Mode() && req.Mode != file.attrs().Mode || req.Valid.Uid() || req.Valid.Gid() {
+		if err := file.checkNameIsItsOwn(); err != nil {
+			return err
+		}
+	}
 	path := file.AbsolutePath()
 
 	if req.Valid.Mode() || req.Valid.Uid() || req.Valid.Gid() {
@@ -679,6 +684,11 @@ func (file *FileINode) setTimes(req *fuse.SetattrRequest, resp *fuse.SetattrResp
 		file.setMtime = &mtime
 		file.updateAttrs(func(attrs *Attrs) { attrs.Mtime = mtime })
 		return nil
+	}
+	if req.Valid.Mtime() {
+		if err := file.checkNameIsItsOwn(); err != nil {
+			return err
+		}
 	}
 	return UpdateTS(&file.attrCache, file.FileSystem, file.AbsolutePath(), req, resp)
 }
@@ -1038,15 +1048,7 @@ func (file *FileINode) savedByAnother() bool {
 			return false
 		}
 	}
-	var held Attrs
-	switch p := file.fileProxy.(type) {
-	case *RemoteROFileProxy:
-		held = statusOf(p.hdfsReader)
-	case *LocalRWFileProxy:
-		if file.loadedBase != nil {
-			held = *file.loadedBase
-		}
-	}
+	held := file.held()
 	if held.FileID == 0 {
 		return false
 	}
@@ -1072,6 +1074,42 @@ func (file *FileINode) keepName() bool {
 	name, parent := file.nameAndParent()
 	dir := baseOf(parent)
 	return dir != nil && dir.putBack(name, file)
+}
+
+// held is the version on HopsFS of the file that the open handles hold, with a FileID of 0 when it is not
+// known. Caller holds fileHandleMutex.
+func (file *FileINode) held() Attrs {
+	switch p := file.fileProxy.(type) {
+	case *RemoteROFileProxy:
+		return statusOf(p.hdfsReader)
+	case *LocalRWFileProxy:
+		if file.loadedBase != nil {
+			return *file.loadedBase
+		}
+	}
+	return Attrs{}
+}
+
+// checkNameIsItsOwn is ESTALE when a handle holds the file and another client gave its name to another
+// file: HopsFS changes a mode, an owner or a time by name, so the change would go to that one. The kernel
+// looks the name up again for a change by name, and a program that has the file open gets the error.
+// Lock order: fileHandleMutex (1) alone
+func (file *FileINode) checkNameIsItsOwn() error {
+	file.lockFileHandles()
+	defer file.unlockFileHandles()
+	held := file.held()
+	if len(file.activeHandles) == 0 || held.FileID == 0 {
+		return nil
+	}
+	named, err := file.FileSystem.getDFSConnector().Stat(file.AbsolutePath())
+	if err != nil {
+		return err
+	}
+	if err := sameFile(held.FileID, named.FileID); err != nil {
+		file.leaveFolder()
+		return err
+	}
+	return nil
 }
 
 // leaveFolder takes the node out of its folder, as its name is another file's now.
