@@ -300,6 +300,7 @@ func (fh *FileHandle) checkQuotaForWrite(offset int64, n int) error {
 // cutTo notes that a program made the file size bytes long. Caller holds dataMutex.
 func (file *FileINode) cutTo(size int64) {
 	file.cut = file.cut || size < file.copyOf.size
+	file.again = min(file.again, size)
 	if size == 0 { // it is written anew once more
 		file.refused = span{}
 	} else if !file.refused.empty() {

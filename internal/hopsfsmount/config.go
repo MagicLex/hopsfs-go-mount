@@ -31,6 +31,7 @@ var LazyMount bool = false
 var AllowedPrefixesString string = "*"
 var ReadOnly bool = false
 var DelaySyncUntilClose bool = true
+var FsyncPace int64 = 2 << 20
 var Tls bool = false
 var Connectors int
 var ExtraConnectors int
@@ -74,6 +75,7 @@ func ParseArgsAndInitLogger(retryPolicy *RetryPolicy) {
 	flag.StringVar(&AllowedPrefixesString, "allowedPrefixes", "*", "Comma-separated list of allowed path prefixes on the remote file system, if specified the mount point will expose access to those prefixes only. Every directory between -srcDir and a prefix must itself be allowed, or the prefix cannot be reached; allowing a directory exposes everything under it")
 	flag.BoolVar(&ReadOnly, "readOnly", false, "Enables mount with readonly")
 	flag.BoolVar(&DelaySyncUntilClose, "delaySyncUntilClose", true, "Delay sync/flush operations until file close (default: true)")
+	flag.Int64Var(&FsyncPace, "fsyncPace", 2<<20, "Bytes a second that the saves at an fsync may send to HopsFS again, over the whole mount, with -delaySyncUntilClose=false. An fsync above it waits, 20 seconds at most. What a program has written anew is not counted. 0: no pace")
 	flag.StringVar(&LogLevel, "logLevel", "info", "logs to be printed. error, warn, info, debug, trace")
 	flag.StringVar(&StagingDir, "stageDir", "/tmp", "stage directory for writing files")
 	flag.BoolVar(&Tls, "tls", false, "Enables tls connections")

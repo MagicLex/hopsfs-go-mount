@@ -38,6 +38,7 @@ type FileSystem struct {
 	Clock               Clock                    // interface to get wall clock time
 	FsInfo              FsInfo                   // Usage of HDFS, including capacity, remaining, used sizes.
 	quota               quotaCache               // of the mounted project
+	fsyncPace           fsyncPace                // of the saves at an fsync
 	joinMutex           sync.Mutex               // held while another client's version is fetched to be joined, so one at a time; taken after a file's dataMutex and before its fileHandleMutex
 
 	closeOnUnmount            []io.Closer         // list of opened files (zip archives) to be closed on unmount
@@ -70,6 +71,7 @@ func NewFileSystem(hdfsAccessors []HdfsAccessor, srcDir string, allowedPrefixes 
 		DelaySyncUntilClose: delaySyncUntilClose,
 		RetryPolicy:         retryPolicy,
 		Clock:               clock,
+		fsyncPace:           fsyncPace{perSecond: FsyncPace},
 		SrcDir:              srcDir,
 		tracker:             newNodeTracker(clock)}
 	for _, opt := range opts {

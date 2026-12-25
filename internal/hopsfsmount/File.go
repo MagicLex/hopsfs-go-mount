@@ -74,6 +74,7 @@ type FileINode struct {
 	cut              bool          // a program made the file shorter than HopsFS has it, to write it anew
 	refused          span          // the bytes of it that the quota refused and that are still missing, so no save of it lands
 	edited           bool          // the local copy has had another change than an append since
+	again            int64         // as much of the local copy's beginning as HopsFS may have already, which a save sends again: its size at the last save, less what a truncate took
 	doubt            unanswered    // the save whose rename may have run
 	marked           []string      // the hidden files that marks of ours on the version copyOf name
 	joins            int           // of the save that runs
@@ -654,9 +655,12 @@ func (file *FileINode) Fsync(ctx context.Context, req *fuse.FsyncRequest) error 
 	}
 
 	logger.Info("Fsync file", file.logInfo(logger.Fields{Operation: Fsync}))
+	file.waitForFsync(ctx)
 	file.lockData()
 	defer file.unlockData()
+	file.joinUntil = file.FileSystem.Clock.Now().Add(fsyncJoinsFor)
 	err := file.flushToDFS(Fsync)
+	file.joinUntil = time.Time{}
 	if err == nil && file.conflictPath != "" {
 		err = syscall.ESTALE // as tellWriter: the kernel does not say which handle asks
 	}
