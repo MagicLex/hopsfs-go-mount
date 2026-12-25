@@ -52,3 +52,30 @@ func TestANameThatAnotherClientDeletedIsMadeAgain(t *testing.T) {
 		}
 	}
 }
+
+// A program writes a file that another client deletes. A second program's open does not find it, and does
+// not take the first one's file out of its folder: there are never two files of one name here.
+func TestAnOpenOfADeletedFileLeavesItToItsWriter(t *testing.T) {
+	setForTest(t, &CacheAttrsTimeDuration, 500*time.Millisecond)
+	for _, flags := range []int{os.O_RDONLY, os.O_RDWR} {
+		t.Run(fmt.Sprintf("flags=%d", flags), func(t *testing.T) {
+			eachKindOfFile(t, func(t *testing.T, e *wbEnv, size int) {
+				e.writeRemote("f", strings.Repeat("o", size))
+				first, err := os.OpenFile(e.local("f"), os.O_RDWR, 0)
+				require.NoError(t, err)
+				defer first.Close()
+				_, err = first.WriteString("first")
+				require.NoError(t, err)
+				require.NoError(t, e.ext.Remove(e.remote("f")))
+				time.Sleep(CacheAttrsTimeDuration + 100*time.Millisecond)
+
+				_, err = os.OpenFile(e.local("f"), flags, 0)
+				assert.ErrorIs(t, err, os.ErrNotExist)
+				if second, err := os.OpenFile(e.local("f"), flags|os.O_CREATE, 0644); err == nil {
+					second.Close()
+					assert.Fail(t, "a second file has the name of the one that is written")
+				}
+			})
+		})
+	}
+}

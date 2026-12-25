@@ -167,7 +167,7 @@ func (file *FileINode) Open(ctx context.Context, req *fuse.OpenRequest, resp *fu
 		}
 		return nil, syscall.ESTALE
 	}
-	if err == syscall.ENOENT {
+	if err == syscall.ENOENT && !file.owesSave() {
 		// Another client deleted it, and the kernel still has the name. ESTALE has it look the name up
 		// again, and make the file when the program asked for that.
 		file.leaveFolder()
@@ -214,6 +214,15 @@ func (file *FileINode) takeUploadError() error {
 		return wb.takeError(file.AbsolutePath())
 	}
 	return nil
+}
+
+// owesSave reports whether a program here writes the file, or a save of it is on its way. The file keeps
+// its node in the folder then: a delete, a rename and a create find it there, and with a second node its
+// save would meet what that one holds.
+func (file *FileINode) owesSave() bool {
+	file.lockFileHandles()
+	defer file.unlockFileHandles()
+	return file.heldForWriting() || file.FileSystem.WB != nil && file.FileSystem.WB.pending(file.AbsolutePath())
 }
 
 // Unregisters an opened file handle
