@@ -93,7 +93,7 @@ func withCutSaves(t *testing.T, fn func(t *testing.T, e *openEnv, saves *cutSave
 		for name, begin := range changes {
 			for _, size := range []int{4096, 100 * 1024} {
 				t.Run(fmt.Sprintf("%s/size=%d", name, size), func(t *testing.T) {
-					folder := fmt.Sprintf("%.7s-%d", name, size)
+					folder := fmt.Sprintf("%.6s-%d", name, size)
 					require.NoError(t, e.ext.Mkdir(e.remote(folder), 0755))
 					defer saves.cut.Store(nil)
 					fn(t, &openEnv{t: t, mnt: e.local(folder), dir: e.remote(folder), ext: e.ext}, saves, begin, size)
@@ -409,7 +409,7 @@ func TestAFolderIsDeletedDuringASaveInIt(t *testing.T) {
 // A file is deleted while its save runs. The upload ends there, and leaves nothing.
 func TestAFileDeletedDuringItsSaveEndsTheUpload(t *testing.T) {
 	withCutSaves(t, func(t *testing.T, e *openEnv, saves *cutSaves, begin change, size int) {
-		old := strings.Repeat("o", 10*size) // several writes
+		old := strings.Repeat("o", max(10*size, 1<<20)) // several writes
 		e.writeRemote("f", old)
 		f, _ := begin(t, e.local("f"), old)
 		var calls atomic.Int32
@@ -426,10 +426,61 @@ func TestAFileDeletedDuringItsSaveEndsTheUpload(t *testing.T) {
 	})
 }
 
+// Another member of the project owns the file by the time that the save ends, and a listing here has said
+// so. The save lands all the same, as this mount's user, who may not give a file away. It takes a
+// superuser to make the other owner: HOPSFS_TEST_DFS is the command, "hdfs dfs" when unset.
+func TestASaveLandsOverAFileOfAnotherOwner(t *testing.T) {
+	withCutSaves(t, func(t *testing.T, e *openEnv, saves *cutSaves, begin change, size int) {
+		old := strings.Repeat("o", size)
+		e.writeRemote("f", old)
+		f, whole := begin(t, e.local("f"), old)
+		var calls atomic.Int32
+		giveAway := func(at string) error {
+			if at == "closed" && calls.Add(1) == 1 {
+				superuser(t, "HOPSFS_TEST_DFS", "dfs", "-chown", "hdfs", e.remote("f"))
+				assert.Equal(t, []string{"f"}, names(t, e.mnt))
+			}
+			return nil
+		}
+		saves.cut.Store(&giveAway)
+		assert.NoError(t, f.Close())
+		assert.EqualValues(t, 1, calls.Load(), "saves")
+		assertBytes(t, whole, e.readRemote("f"), "after the save")
+		assert.Equal(t, []string{"f"}, names(t, e.mnt))
+	})
+}
+
+// A program writes a file that another client deletes. A second program's open does not find it, and does
+// not take the first one's file out of its folder: there are never two files of one name here.
+func TestAnOpenOfADeletedFileLeavesItToItsWriter(t *testing.T) {
+	setForTest(t, &CacheAttrsTimeDuration, 500*time.Millisecond)
+	for _, flags := range []int{os.O_RDONLY, os.O_RDWR} {
+		t.Run(fmt.Sprintf("flags=%d", flags), func(t *testing.T) {
+			eachKindOfFile(t, func(t *testing.T, e *openEnv, size int) {
+				e.writeRemote("f", strings.Repeat("o", size))
+				first, err := os.OpenFile(e.local("f"), os.O_RDWR, 0)
+				require.NoError(t, err)
+				defer first.Close()
+				_, err = first.WriteString("first")
+				require.NoError(t, err)
+				require.NoError(t, e.ext.Remove(e.remote("f")))
+				time.Sleep(CacheAttrsTimeDuration + 100*time.Millisecond)
+
+				_, err = os.OpenFile(e.local("f"), flags, 0)
+				assert.ErrorIs(t, err, os.ErrNotExist)
+				if second, err := os.OpenFile(e.local("f"), flags|os.O_CREATE, 0644); err == nil {
+					second.Close()
+					assert.Fail(t, "a second file has the name of the one that is written")
+				}
+			})
+		})
+	}
+}
+
 // A program's file goes to another folder while its save runs. It lands there.
 func TestAFileMovedToAnotherFolderDuringItsSaveLands(t *testing.T) {
 	for _, call := range []string{"write", "closed"} {
-		for _, folder := range []string{"", ", whose old folder is renamed", ", whose old folder is another now"} {
+		for _, folder := range []string{"", ", whose old folder is renamed", ", whose old folder is another now", ", whose old folder is deleted"} {
 			t.Run("before the end of the "+call+folder, func(t *testing.T) {
 				withCutSaves(t, func(t *testing.T, e *openEnv, saves *cutSaves, begin change, size int) {
 					old := strings.Repeat("o", size)
@@ -444,11 +495,14 @@ func TestAFileMovedToAnotherFolderDuringItsSaveLands(t *testing.T) {
 							return nil
 						}
 						assert.NoError(t, os.Rename(e.local("a/f"), e.local("b/f")))
-						if folder != "" {
+						switch folder {
+						case ", whose old folder is renamed":
 							assert.NoError(t, os.Rename(e.local("a"), e.local("c")))
-						}
-						if folder == ", whose old folder is another now" {
+						case ", whose old folder is another now":
+							assert.NoError(t, os.Rename(e.local("a"), e.local("c")))
 							assert.NoError(t, os.Mkdir(e.local("a"), 0755))
+						case ", whose old folder is deleted":
+							assert.NoError(t, os.Remove(e.local("a")))
 						}
 						return nil
 					}

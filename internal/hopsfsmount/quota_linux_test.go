@@ -36,9 +36,14 @@ func (e *quotaEnv) local(name string) string  { return path.Join(e.mnt, name) }
 func (e *quotaEnv) remote(name string) string { return path.Join(e.dir, name) }
 
 func dfsadmin(t *testing.T, args ...string) {
-	command := strings.Fields(os.Getenv("HOPSFS_TEST_DFSADMIN"))
+	superuser(t, "HOPSFS_TEST_DFSADMIN", "dfsadmin", args...)
+}
+
+// superuser runs "hdfs <tool>" as HopsFS' superuser, by the command that the variable names when it is set.
+func superuser(t *testing.T, variable, tool string, args ...string) {
+	command := strings.Fields(os.Getenv(variable))
 	if len(command) == 0 {
-		command = []string{"hdfs", "dfsadmin"}
+		command = []string{"hdfs", tool}
 	}
 	out, err := exec.Command(command[0], append(command[1:], args...)...).CombinedOutput()
 	require.NoError(t, err, "%v: %s", args, out)

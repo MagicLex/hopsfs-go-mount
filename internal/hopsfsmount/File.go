@@ -67,6 +67,7 @@ type FileINode struct {
 	pendingDFSWriter HdfsWriter    // Writer from initial create, reused on first flush to avoid redundant Remove+Recreate
 	loadedBase       *Attrs        // HopsFS status the staged content was loaded from, or landed as; set under fileHandleMutex, but for a failed write, which holds dataMutex
 	saveNumber       uint32        // in the name of the hidden file that a save writes, 0 before the first one; protected by dataMutex
+	setSince         modeAndOwner  // changed here since the save that runs made its hidden file; protected by nameMutex
 	copyOf           version       // the version on HopsFS that the local copy is of; this and the next seven are set as loadedBase is
 	onHopsFS         int64         // the local copy's bytes up to here are in that version, and those behind it were added here
 	cut              bool          // a program made the file shorter than HopsFS has it, to write it anew
@@ -196,7 +197,7 @@ func (file *FileINode) Open(ctx context.Context, req *fuse.OpenRequest, resp *fu
 		}
 		return nil, syscall.ESTALE
 	}
-	if err == syscall.ENOENT {
+	if err == syscall.ENOENT && !file.owesSave() {
 		// Another client deleted it, and the kernel still has the name. ESTALE has it look the name up
 		// again, and make the file when the program asked for that.
 		file.leaveFolder()
@@ -235,6 +236,15 @@ func (file *FileINode) heldBeside(handle *FileHandle) bool {
 		}
 	}
 	return false
+}
+
+// owesSave reports whether a program here writes the file, or wrote it and no save has landed. The file
+// keeps its node in the folder then: a delete, a rename and a create find it there, and with a second
+// node its save would go over what that one holds.
+func (file *FileINode) owesSave() bool {
+	file.lockFileHandles()
+	defer file.unlockFileHandles()
+	return file.changedHere.Load() || file.heldForWriting()
 }
 
 // Unregisters an opened file handle, and reports whether it was the last one, whose close drops the staging copy
@@ -708,11 +718,19 @@ func (file *FileINode) setModeAndOwner(req *fuse.SetattrRequest, resp *fuse.Seta
 		if err := ChmodOp(&file.attrCache, file.FileSystem, path, req, resp); err != nil {
 			return err
 		}
+		mode := req.Mode
+		file.setSince.mode = &mode
 	}
 
 	if req.Valid.Uid() || req.Valid.Gid() {
 		if err := SetAttrChownOp(&file.attrCache, file.FileSystem, path, req, resp); err != nil {
 			return err
+		}
+		if req.Valid.Uid() {
+			file.setSince.user = file.attrs().DFSUserName
+		}
+		if req.Valid.Gid() {
+			file.setSince.group = file.attrs().DFSGroupName
 		}
 	}
 
@@ -1096,13 +1114,8 @@ func (file *FileINode) takeOpened(flags fuse.OpenFlags, known uint64, opened *At
 // would write over what the others see. Caller holds fileHandleMutex.
 func (file *FileINode) savedByAnother() bool {
 	now := file.FileSystem.Clock.Now()
-	if file.unlinked.Load() || file.changedHere.Load() || !now.After(file.sharedUntil) {
+	if file.unlinked.Load() || file.changedHere.Load() || !now.After(file.sharedUntil) || file.heldForWriting() {
 		return false
-	}
-	for _, h := range file.activeHandles {
-		if !h.fileFlags.IsReadOnly() {
-			return false
-		}
 	}
 	held := file.held()
 	if held.FileID == 0 {
