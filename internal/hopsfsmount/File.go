@@ -35,6 +35,7 @@ import (
 // Valid lock acquisitions:
 //   - dataMutex (3) → fileHandleMutex (1)
 //   - fileMutex (2) → fileHandleMutex (1)
+//   - dataMutex (3) → the file system's joinMutex → fileHandleMutex (1)
 //   - fileHandleMutex (1) → a directory's childrenMutex (leaveFolder, keepName)
 //   - dataMutex (3), or a directory's dirMutex → nameMutex → a directory's childrenMutex
 //   - fileMutex (2) → nameMutex, for a change of mode or owner
@@ -73,11 +74,10 @@ type FileINode struct {
 	cut              bool          // a program made the file shorter than HopsFS has it, to write it anew
 	refused          span          // the bytes of it that the quota refused and that are still missing, so no save of it lands
 	edited           bool          // the local copy has had another change than an append since
-	doubt            uint64        // the file of a save whose rename may have run, 0: none
+	doubt            version       // the file of a save whose rename may have run; id 0: none
 	joins            int           // of the save that runs
 	conflictPath     string        // where the copy went when another client had saved the file
 	conflictID       uint64        // the file that a save made there
-	untold           bool          // a reader's close found that conflict, and no program that writes knows of it
 	trackedNode
 
 	// The file's name was deleted, or given to another file by a rename, through this mount. What
@@ -279,7 +279,8 @@ func (file *FileINode) closeStaging() {
 		cached := false
 		// If caching is enabled and this is a LocalRWFileProxy, add to cache, as the version that the copy
 		// is of. The node may have a later one by now: a listing gives it what another client saved.
-		if lrwfp, ok := file.fileProxy.(*LocalRWFileProxy); ok && StagingCache != nil && !file.unlinked.Load() && !file.isDirty && file.loadedBase != nil {
+		// A copy whose bytes went to a conflict file is no version of the name.
+		if lrwfp, ok := file.fileProxy.(*LocalRWFileProxy); ok && StagingCache != nil && !file.unlinked.Load() && !file.isDirty && file.loadedBase != nil && file.conflictPath == "" {
 			stat, statErr := lrwfp.localFile.Stat()
 			localPath := lrwfp.localFile.Name()
 			if statErr == nil && localPath != "" {
@@ -376,6 +377,7 @@ func (file *FileINode) flushToDFS(operation string) error {
 				logger.Error("Failed to close pending DFS writer during flush", file.logInfo(logger.Fields{Operation: operation, Error: err}))
 				return err
 			}
+			file.savedAs(w.FileID(), 0)
 			if file.setMtime != nil {
 				file.statusAfterUpload(operation, w)
 			}
@@ -574,7 +576,7 @@ func (file *FileINode) flushAttempt(operation string) (err error) {
 		return err
 	}
 	if hidden != nil {
-		if err = file.takeName(hidden, w); err == errOtherVersion {
+		if err = file.takeName(hidden, w, written); err == errOtherVersion {
 			return file.saveBesideOther(hidden, w.FileID(), lrwfp)
 		} else if err != nil {
 			logger.Error("The saved file did not take its name", file.logInfo(logger.Fields{Operation: operation, From: hidden.path(), Error: err}))
@@ -622,7 +624,11 @@ func (file *FileINode) Fsync(ctx context.Context, req *fuse.FsyncRequest) error 
 	logger.Info("Fsync file", file.logInfo(logger.Fields{Operation: Fsync}))
 	file.lockData()
 	defer file.unlockData()
-	return file.flushToDFS(Fsync)
+	err := file.flushToDFS(Fsync)
+	if err == nil && file.conflictPath != "" {
+		err = syscall.ESTALE // as tellWriter: the kernel does not say which handle asks
+	}
+	return err
 }
 
 // Invalidates metadata cache, so next ls or stat gives up-to-date file attributes

@@ -617,10 +617,7 @@ func TestASaveWhoseAnswerIsLostWritesNoRowTwice(t *testing.T) {
 							os.ReadFile(e.local("log"))
 						}
 						e.add(f, "ours 2\n")
-						err = f.Sync() // a conflict is told once
-						if again := f.Sync(); err == nil {
-							err = again
-						}
+						err = f.Sync()
 						if third {
 							assert.Error(t, err)
 							same(t, theirs, e.readRemote("log"), "their log")
@@ -660,6 +657,86 @@ func (a awayAtJoin) Stat(p string) (Attrs, error) {
 		return Attrs{}, errAway
 	}
 	return a.HdfsAccessor.Stat(p)
+}
+
+// The answer of a pod's save is lost, and another client then appends to that very file, as the Java client
+// does in place. The next save knows its own file by the id, and keeps the other client's rows.
+func TestAnAppendToASaveWhoseAnswerIsLostStays(t *testing.T) {
+	twoSizes(t, func(t *testing.T, e *openEnv, size int) {
+		first := strings.Repeat("o", size) + "\n"
+		e.writeRemote("log", first)
+		var armed, away atomic.Bool
+		e.swapConnector(func(real HdfsAccessor) HdfsAccessor {
+			return lostSave{real, &armed, &away, false, errAway, func() { away.Store(true) }}
+		})
+		f := e.appender("log")
+		defer f.Close()
+		e.add(f, "ours 1\n")
+		armed.Store(true)
+		require.Error(t, f.Sync())
+		away.Store(false)
+		e.appendExternal("log", "theirs\n")
+		e.add(f, "ours 2\n")
+		require.NoError(t, f.Sync())
+		same(t, first+"ours 1\ntheirs\nours 2\n", e.readRemote("log"), "the log")
+		assert.Empty(t, e.conflictFiles("log"))
+	})
+}
+
+// A logger makes its file and starts a child process, which closes its copy of the empty file. Another client
+// appends to it before the logger's first row.
+func TestAnAppendToANewEmptyFileStays(t *testing.T) {
+	one(t, func(e *openEnv) {
+		f := e.appender("log")
+		defer f.Close()
+		require.NoError(e.t, e.save(f))
+		e.appendExternal("log", "theirs\n")
+		e.add(f, "ours\n")
+		require.NoError(e.t, f.Sync())
+		same(e.t, "theirs\nours\n", e.readRemote("log"), "the log")
+		assert.Empty(e.t, e.conflictFiles("log"))
+	})
+}
+
+// A program edits a file in place while another client moves it away, and gets a conflict file. The other
+// client moves the file back. Every open here reads that one, and never the edited copy.
+func TestAConflictLeavesNoCopyForTheNextOpen(t *testing.T) {
+	held(t, func(t *testing.T, e *openEnv, size int) {
+		old := strings.Repeat("o", size)
+		e.writeRemote("f", old)
+		f, err := os.OpenFile(e.local("f"), os.O_RDWR, 0)
+		require.NoError(t, err)
+		_, err = f.WriteAt([]byte("edit"), 0)
+		require.NoError(t, err)
+		require.NoError(t, e.ext.Rename(e.remote("f"), e.remote("f.bak")))
+		assert.ErrorIs(t, f.Close(), syscall.ESTALE)
+		require.Len(t, e.conflictFiles("f"), 1)
+		require.NoError(t, e.ext.Rename(e.remote("f.bak"), e.remote("f")))
+		anOpenAsksAgain()
+		b, err := os.ReadFile(e.local("f"))
+		require.NoError(t, err)
+		same(t, old, string(b), "the file that came back")
+	})
+}
+
+// A child process closes its copy of the file first, and hears of the conflict. The program that wrote hears
+// of it at its own fsync and close too.
+func TestEveryCloseOfAWriterTellsOfTheConflict(t *testing.T) {
+	one(t, func(e *openEnv) {
+		e.writeRemote("f", "old")
+		f, err := os.OpenFile(e.local("f"), os.O_RDWR, 0)
+		require.NoError(e.t, err)
+		reader, err := os.Open(e.local("f"))
+		require.NoError(e.t, err)
+		_, err = f.WriteAt([]byte("edit"), 0)
+		require.NoError(e.t, err)
+		e.replaceRemote("f", "theirs")
+		assert.ErrorIs(e.t, e.save(f), syscall.ESTALE, "the child's close")
+		assert.NoError(e.t, reader.Close(), "a reader")
+		assert.ErrorIs(e.t, f.Sync(), syscall.ESTALE)
+		assert.ErrorIs(e.t, f.Close(), syscall.ESTALE)
+		same(e.t, "theirs", e.readRemote("f"), "f")
+	})
 }
 
 func TestAnOutageKeepsTheJoinForTheNextSave(t *testing.T) {

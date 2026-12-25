@@ -102,9 +102,9 @@ func (file *FileINode) createHidden() (*hiddenUpload, HdfsWriter, error) {
 	return h, w, err
 }
 
-// takeName gives the hidden file that w has ended the file's name, which may have changed since the
+// takeName gives the hidden file that w has ended with written bytes the file's name, which may have changed since the
 // upload began. Must be called with dataMutex held
-func (file *FileINode) takeName(h *hiddenUpload, w HdfsWriter) error {
+func (file *FileINode) takeName(h *hiddenUpload, w HdfsWriter, written uint64) error {
 	file.nameMutex.Lock()
 	defer file.nameMutex.Unlock()
 	if file.unlinked.Load() {
@@ -136,7 +136,7 @@ func (file *FileINode) takeName(h *hiddenUpload, w HdfsWriter) error {
 	if err != nil {
 		if landed, statErr := connector().Stat(name); statErr != nil || landed.FileID != w.FileID() {
 			if _, goneErr := connector().Stat(h.path()); goneErr != nil {
-				file.doubt = w.FileID() // the rename may have run
+				file.doubt = version{w.FileID(), int64(written)} // the rename may have run
 			}
 			return uploadGone(err)
 		} // else HopsFS made the rename and its answer was lost

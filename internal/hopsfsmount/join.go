@@ -68,7 +68,7 @@ func (file *FileINode) setLocalCopy(stagingFile *os.File) error {
 	default:
 		file.copyOf = version{}
 	}
-	file.onHopsFS, file.edited, file.conflictPath, file.untold, file.doubt = st.Size(), false, "", false, 0
+	file.onHopsFS, file.edited, file.conflictPath, file.doubt = st.Size(), false, "", version{}
 	file.cut, file.refused = false, span{}
 	return nil
 }
@@ -76,7 +76,7 @@ func (file *FileINode) setLocalCopy(stagingFile *os.File) error {
 // savedAs records that the whole copy, written bytes, is on HopsFS as the file id. Caller holds dataMutex.
 func (file *FileINode) savedAs(id uint64, written uint64) {
 	file.copyOf = version{id, int64(written)}
-	file.onHopsFS, file.edited, file.cut, file.conflictPath, file.doubt = int64(written), false, false, "", 0
+	file.onHopsFS, file.edited, file.cut, file.conflictPath, file.doubt = int64(written), false, false, "", version{}
 }
 
 // hasOtherVersion reports whether the name holds another version than the copy is of, or none any more:
@@ -94,12 +94,12 @@ func (file *FileINode) hasOtherVersion(name string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if file.doubt != 0 && current.FileID == file.doubt {
-		file.savedAs(current.FileID, current.Size)
+	if file.doubt.id != 0 && current.FileID == file.doubt.id {
+		file.savedAs(file.doubt.id, uint64(file.doubt.size)) // another client may have appended to it since
 	}
 	other := !file.copyOf.is(current)
-	file.edited = file.edited || file.doubt != 0 && other
-	file.doubt = 0
+	file.edited = file.edited || file.doubt.id != 0 && other
+	file.doubt = version{}
 	return other, nil
 }
 
@@ -152,21 +152,15 @@ func (file *FileINode) saveBesideOther(h *hiddenUpload, id uint64, lrwfp *LocalR
 	return syscall.ESTALE
 }
 
-// tellWriter gives the ESTALE of a conflict to a program that writes: any handle's close saves what the
-// others wrote, and a program that only read has done nothing wrong. Caller holds dataMutex.
+// tellWriter gives the ESTALE of a conflict to every close and fsync of a handle that can write, as long as
+// the bytes are in the conflict file: a child process that closes its copy of the handle may hear it first.
+// A program that only read has done nothing wrong. Caller holds dataMutex.
 func (fh *FileHandle) tellWriter(err error) error {
-	file := fh.File
-	if fh.fileFlags.IsReadOnly() {
-		if err == syscall.ESTALE {
-			file.untold, err = true, nil
-		}
-		return err
-	}
-	if err == nil && file.untold {
-		err = syscall.ESTALE
-	}
-	if err == syscall.ESTALE {
-		file.untold = false
+	switch {
+	case fh.fileFlags.IsReadOnly() && err == syscall.ESTALE:
+		return nil
+	case !fh.fileFlags.IsReadOnly() && err == nil && fh.File.conflictPath != "":
+		return syscall.ESTALE
 	}
 	return err
 }
@@ -229,9 +223,9 @@ func (file *FileINode) join(lrwfp *LocalRWFileProxy) error {
 	old := lrwfp.localFile
 	lrwfp.localFile = joined
 	file.loadedBase = &theirs
+	file.savedAs(theirs.FileID, theirs.Size)
 	file.unlockFileHandles()
 	old.Close()
-	file.savedAs(theirs.FileID, theirs.Size)
 	if added == 0 {
 		file.changedHere.Store(false)
 	}
@@ -295,7 +289,7 @@ func (file *FileINode) joinBesideWriter() {
 	file.lockFileHandles()
 	same := file.fileProxy == FileProxy(lrwfp)
 	file.unlockFileHandles()
-	if file.edited || file.copyOf.id == 0 || file.doubt != 0 || !same || file.pendingDFSWriter != nil {
+	if file.edited || file.copyOf.id == 0 || file.doubt.id != 0 || !same || file.pendingDFSWriter != nil {
 		return
 	}
 	current, err := file.FileSystem.getDFSConnector().Stat(file.AbsolutePath())

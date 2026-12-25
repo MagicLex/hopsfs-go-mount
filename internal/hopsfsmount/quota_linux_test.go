@@ -477,6 +477,12 @@ func TestSavesInTurnPassBesideTheQuota(t *testing.T) {
 
 // A save that cannot fit is uploaded once, and not again and again beside what was freed.
 func TestASaveThatCannotFitIsUploadedOnce(t *testing.T) {
+	for name, flags := range map[string]int{"appended to": os.O_APPEND, "written anew": os.O_TRUNC} {
+		t.Run(name, func(t *testing.T) { aSaveThatCannotFitIsUploadedOnce(t, flags) })
+	}
+}
+
+func aSaveThatCannotFitIsUploadedOnce(t *testing.T, flags int) {
 	withQuota(t, func(e *quotaEnv) { dfsadmin(t, "-setSpaceQuota", "1g", e.dir) }, func(e *quotaEnv) {
 		statfs(t, e.mnt)
 		e.put("small", keepSize)
@@ -485,9 +491,9 @@ func TestASaveThatCannotFitIsUploadedOnce(t *testing.T) {
 		creates := &uploadHooks{HdfsAccessor: e.fs.HdfsAccessors[0]}
 		e.fs.HdfsAccessors[0] = creates
 		e.fs.hdfsAccessorsLock.Unlock()
-		f, err := os.OpenFile(e.local("small"), os.O_WRONLY|os.O_APPEND, 0)
+		f, err := os.OpenFile(e.local("small"), os.O_WRONLY|flags, 0)
 		require.NoError(t, err)
-		_, err = f.WriteString("more")
+		_, err = f.WriteString(strings.Repeat("m", keepSize))
 		require.NoError(t, err)
 		require.NoError(t, os.WriteFile(e.local("other"), []byte("x"), 0644))
 		require.NoError(t, os.Remove(e.local("other")))

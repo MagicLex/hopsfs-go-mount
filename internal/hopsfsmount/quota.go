@@ -321,7 +321,14 @@ func (file *FileINode) sizeOnHopsFS() int64 {
 // and tells whether it has. waits is how many seconds there are left. Must be called with dataMutex held
 func (file *FileINode) waitForRoom(waits *int) bool {
 	c, folder := &file.FileSystem.quota, file.FileSystem.quotaFolder()
-	size := int64(file.attrs().Size)
+	size := int64(file.attrs().Size) // of the version before, when the file was written anew
+	file.lockFileHandles()
+	if lrwfp, ok := file.fileProxy.(*LocalRWFileProxy); ok {
+		if info, err := lrwfp.localFile.Stat(); err == nil {
+			size = info.Size()
+		}
+	}
+	file.unlockFileHandles()
 	for *waits > 0 && c.freedLately(file.FileSystem.Clock.Now()) {
 		*waits--
 		time.Sleep(time.Second)
