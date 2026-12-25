@@ -499,23 +499,27 @@ func TestARowThatWasSavedIsNeverLost(t *testing.T) {
 	})
 }
 
-// lostSave runs the rename of the next save and loses the answer. Then HopsFS is away, or a third client
-// has saved the file at once.
+// lostSave loses the answer of the next save's rename. Then HopsFS is away, or a third client has saved
+// the file at once.
 type lostSave struct {
 	HdfsAccessor
 	armed, away *atomic.Bool
+	notRun      bool  // the request was lost, not the answer
+	answer      error // errAway, or what a second try of the rename answers
 	after       func()
 }
 
 var errAway = &connectionFailure{sent: true, err: errors.New("the connection ended before the answer")}
 
 func (l lostSave) Rename2(oldPath, newPath string, options hdfs.RenameOptions) error {
-	err := l.HdfsAccessor.Rename2(oldPath, newPath, options)
-	if err == nil && strings.HasPrefix(path.Base(oldPath), ".hopsfs-") && l.armed.CompareAndSwap(true, false) {
-		l.after()
-		return errAway
+	armed := strings.HasPrefix(path.Base(oldPath), ".hopsfs-") && l.armed.CompareAndSwap(true, false)
+	if !armed || !l.notRun {
+		if err := l.HdfsAccessor.Rename2(oldPath, newPath, options); err != nil || !armed {
+			return err
+		}
 	}
-	return err
+	l.after()
+	return l.answer
 }
 
 func (l lostSave) Stat(p string) (Attrs, error) {
@@ -525,60 +529,153 @@ func (l lostSave) Stat(p string) (Attrs, error) {
 	return l.HdfsAccessor.Stat(p)
 }
 
+func (l lostSave) OpenRead(p string) (ReadSeekCloser, error) {
+	if l.away.Load() {
+		return nil, errAway
+	}
+	return l.HdfsAccessor.OpenRead(p)
+}
+
 func TestASaveWhoseAnswerIsLostWritesNoRowTwice(t *testing.T) {
-	for _, isNew := range []bool{false, true} {
-		for _, third := range []bool{false, true} {
-			for _, opened := range []bool{false, true} {
-				t.Run(fmt.Sprintf("new=%v third client=%v opened between=%v", isNew, third, opened), func(t *testing.T) {
-					held(t, func(t *testing.T, e *wbEnv, size int) {
-						if isNew && size != 4096 {
-							t.Skip("a new file has one size")
-						}
-						first := ""
-						if !isNew {
-							first = strings.Repeat("o", size) + "\n"
-							e.writeRemote("log", first)
-						}
-						var armed, away atomic.Bool
-						theirs := first + "ours 1\ntheirs\n"
-						e.swapConnector(func(real HdfsAccessor) HdfsAccessor {
-							return lostSave{real, &armed, &away, func() {
-								if third {
-									e.replaceRemote("log", theirs)
-								} else {
-									away.Store(true)
+	for _, lost := range []string{"answer", "answer, tried again", "request"} {
+		for _, isNew := range []bool{false, true} {
+			for _, third := range []bool{false, true} {
+				if lost == "request" && third {
+					continue // that is another client's save before ours
+				}
+				for _, opened := range []bool{false, true} {
+					t.Run(fmt.Sprintf("lost %s/new=%v third client=%v opened between=%v", lost, isNew, third, opened), func(t *testing.T) {
+						held(t, func(t *testing.T, e *wbEnv, size int) {
+							if isNew && size != 4096 {
+								t.Skip("a new file has one size")
+							}
+							first := ""
+							if !isNew {
+								first = strings.Repeat("o", size) + "\n"
+								e.writeRemote("log", first)
+							}
+							var answer error = errAway
+							if lost == "answer, tried again" {
+								answer = syscall.ENOENT
+								if isNew {
+									answer = syscall.EEXIST
 								}
-							}}
+							}
+							var armed, away atomic.Bool
+							theirs := first + "ours 1\ntheirs\n"
+							e.swapConnector(func(real HdfsAccessor) HdfsAccessor {
+								return lostSave{real, &armed, &away, lost == "request", answer, func() {
+									if third {
+										e.replaceRemote("log", theirs)
+									} else {
+										away.Store(true)
+									}
+								}}
+							})
+							f := e.appender("log")
+							defer f.Close()
+							e.add(f, "ours 1\n")
+							armed.Store(true)
+							err := f.Sync()
+							if !third {
+								assert.Error(t, err)
+							}
+							away.Store(false)
+							if opened {
+								anOpenAsksAgain()
+								os.ReadFile(e.local("log"))
+							}
+							e.add(f, "ours 2\n")
+							f.Sync()
+							err = f.Sync()
+							if third {
+								assert.Error(t, err)
+								same(t, theirs, e.readRemote("log"), "their log")
+								made := e.conflictFiles("log")
+								require.Len(t, made, 1)
+								same(t, first+"ours 1\nours 2\n", e.readRemote(made[0]), "our version")
+								return
+							}
+							require.NoError(t, err)
+							same(t, first+"ours 1\nours 2\n", e.readRemote("log"), "the log")
+							assert.Empty(t, e.conflictFiles("log"))
 						})
-						f := e.appender("log")
-						defer f.Close()
-						e.add(f, "ours 1\n")
-						armed.Store(true)
-						assert.Error(t, f.Sync())
-						away.Store(false)
-						if opened {
-							anOpenAsksAgain()
-							os.ReadFile(e.local("log"))
-						}
-						e.add(f, "ours 2\n")
-						f.Sync()
-						err := f.Sync()
-						if third {
-							assert.Error(t, err)
-							same(t, theirs, e.readRemote("log"), "their log")
-							made := e.conflictFiles("log")
-							require.Len(t, made, 1)
-							same(t, first+"ours 1\nours 2\n", e.readRemote(made[0]), "our version")
-							return
-						}
-						require.NoError(t, err)
-						same(t, first+"ours 1\nours 2\n", e.readRemote("log"), "the log")
-						assert.Empty(t, e.conflictFiles("log"))
 					})
-				})
+				}
 			}
 		}
 	}
+}
+
+// awayAtJoin has HopsFS go away when a save fetches the other client's version.
+type awayAtJoin struct {
+	HdfsAccessor
+	away *atomic.Bool
+}
+
+func (a awayAtJoin) OpenRead(p string) (ReadSeekCloser, error) {
+	if a.away.Load() {
+		return nil, errAway
+	}
+	return a.HdfsAccessor.OpenRead(p)
+}
+
+func TestAnOutageKeepsTheJoinForTheNextSave(t *testing.T) {
+	held(t, func(t *testing.T, e *wbEnv, size int) {
+		first := strings.Repeat("o", size) + "\n"
+		e.writeRemote("log", first)
+		var away atomic.Bool
+		e.swapConnector(func(real HdfsAccessor) HdfsAccessor { return awayAtJoin{real, &away} })
+		f := e.appender("log")
+		defer f.Close()
+		e.add(f, "ours\n")
+		e.replaceRemote("log", first+"theirs\n")
+		away.Store(true)
+		assert.Error(t, f.Sync())
+		assert.Empty(t, e.conflictFiles("log"))
+		away.Store(false)
+		require.NoError(t, f.Sync())
+		same(t, first+"theirs\nours\n", e.readRemote("log"), "the log")
+		assert.Empty(t, e.conflictFiles("log"))
+	})
+}
+
+// refusedConflict refuses the rename to a conflict file while it is armed.
+type refusedConflict struct {
+	HdfsAccessor
+	armed *atomic.Bool
+}
+
+func (r refusedConflict) Rename2(oldPath, newPath string, options hdfs.RenameOptions) error {
+	if r.armed.Load() && strings.Contains(newPath, ".conflict-") {
+		return syscall.EACCES
+	}
+	return r.HdfsAccessor.Rename2(oldPath, newPath, options)
+}
+
+// The other client's version cannot be read, and HopsFS refuses the conflict file too. Once the version
+// can be read, the rows go behind it.
+func TestARefusedConflictFileKeepsTheJoin(t *testing.T) {
+	held(t, func(t *testing.T, e *wbEnv, size int) {
+		first := strings.Repeat("o", size) + "\n"
+		e.writeRemote("log", first)
+		var armed atomic.Bool
+		e.swapConnector(func(real HdfsAccessor) HdfsAccessor { return refusedConflict{real, &armed} })
+		f := e.appender("log")
+		defer f.Close()
+		e.add(f, "ours\n")
+		e.writeRemote("theirs", first+"theirs\n")
+		require.NoError(t, e.ext.Chmod(e.remote("theirs"), 0200))
+		require.NoError(t, e.ext.Rename(e.remote("theirs"), e.remote("log")))
+		armed.Store(true)
+		assert.Error(t, f.Sync())
+		armed.Store(false)
+		assert.Empty(t, e.conflictFiles("log"))
+		require.NoError(t, e.ext.Chmod(e.remote("log"), 0644))
+		require.NoError(t, f.Sync())
+		same(t, first+"theirs\nours\n", e.readRemote("log"), "the log")
+		assert.Empty(t, e.conflictFiles("log"))
+	})
 }
 
 func TestAVersionThatCannotBeReadIsAConflict(t *testing.T) {

@@ -536,12 +536,12 @@ var errTempGone = errors.New("the hidden upload file is gone")
 // base, or the conflict file our bytes went to, or the error. A rename of the file or a folder above it
 // may run meanwhile: then the content goes to the path the file has now.
 func (wb *WriteBehind) publish(e *wbEntry, p string, base *Attrs, gen uint64) (Attrs, string, error) {
-	base, err := wb.settleDoubt(e, p, base)
-	if err != nil {
-		return Attrs{}, "", err
-	}
 	joins := 0
 	for write := 1; ; write++ {
+		var err error
+		if base, err = wb.settleDoubt(e, p, base); err != nil {
+			return Attrs{}, "", err
+		}
 		tuple, conflict, err := wb.publishOnce(e, p, base, gen, joins < joinsPerSave)
 		if err == errJoined {
 			joins++
@@ -655,20 +655,16 @@ func (wb *WriteBehind) publishOnce(e *wbEntry, p string, base *Attrs, gen uint64
 		if err == syscall.ENOENT || !sameVersion(current, *base) {
 			return wb.joinOrConflict(e, p, temp, tuple, gen, mayJoin && err == nil, lrwfp)
 		}
-		if err := wb.renameTemp(temp, p, tuple, hdfs.RENAME_OPTION_NONE); err != nil {
-			wb.doubts(e, tuple, err)
+		if inDoubt, err := wb.renameTemp(temp, p, tuple, hdfs.RENAME_OPTION_NONE); err != nil {
+			wb.doubts(e, tuple, inDoubt)
 			return Attrs{}, "", err
 		}
 		return tuple, "", nil
 	}
 
-	if err := wb.renameTemp(temp, p, tuple, hdfs.RENAME_NOREPLACE); err != nil {
-		wb.doubts(e, tuple, err)
-		// A retried rename whose first call landed answers "exists": then the path holds ours.
-		if err == syscall.EEXIST {
-			if current, statErr := wb.fs.getDFSConnector().Stat(p); statErr == nil && sameVersion(current, tuple) {
-				return tuple, "", nil
-			}
+	if inDoubt, err := wb.renameTemp(temp, p, tuple, hdfs.RENAME_NOREPLACE); err != nil {
+		wb.doubts(e, tuple, inDoubt)
+		if err == syscall.EEXIST && !inDoubt {
 			return wb.joinOrConflict(e, p, temp, tuple, gen, mayJoin, lrwfp)
 		}
 		return Attrs{}, "", err
@@ -676,9 +672,9 @@ func (wb *WriteBehind) publishOnce(e *wbEntry, p string, base *Attrs, gen uint64
 	return tuple, "", nil
 }
 
-// doubts remembers a version whose rename failed in a way that leaves open whether it ran.
-func (wb *WriteBehind) doubts(e *wbEntry, tuple Attrs, err error) {
-	if !maybeRan(err) {
+// doubts remembers a version of which nobody knows whether its rename ran.
+func (wb *WriteBehind) doubts(e *wbEntry, tuple Attrs, inDoubt bool) {
+	if !inDoubt {
 		return
 	}
 	wb.mu.Lock()
@@ -702,23 +698,27 @@ func (wb *WriteBehind) joinOrConflict(e *wbEntry, p, temp string, tuple Attrs, g
 }
 
 // renameTemp gives the temp the name to. When the temp is gone, or the answer was lost, it looks whether
-// that name has the temp's file already. It returns errTempGone when the temp is at neither.
-func (wb *WriteBehind) renameTemp(temp, to string, tuple Attrs, options hdfs.RenameOptions) error {
-	err := wb.fs.getDFSConnector().Rename2(temp, to, options)
-	if err != syscall.ENOENT && !maybeRan(err) {
-		return err
+// that name has the temp's file already. It returns errTempGone when the temp is at neither. inDoubt: the
+// rename may have run.
+func (wb *WriteBehind) renameTemp(temp, to string, tuple Attrs, options hdfs.RenameOptions) (inDoubt bool, err error) {
+	err = wb.fs.getDFSConnector().Rename2(temp, to, options)
+	if err != syscall.ENOENT && err != syscall.EEXIST && !maybeRan(err) {
+		return false, err
 	}
-	if current, statErr := wb.fs.getDFSConnector().Stat(to); statErr == nil && sameVersion(current, tuple) {
-		return nil
+	current, statErr := wb.fs.getDFSConnector().Stat(to)
+	if statErr == nil && sameVersion(current, tuple) {
+		return false, nil // also when a second try of a rename that had run said ENOENT or EEXIST
 	}
-	if _, statErr := wb.fs.getDFSConnector().Stat(temp); err == syscall.ENOENT && statErr == syscall.ENOENT {
-		return errTempGone
+	if maybeRan(err) || statErr != nil && statErr != syscall.ENOENT {
+		return true, err
 	}
-	return err
+	if _, tempErr := wb.fs.getDFSConnector().Stat(temp); tempErr == syscall.ENOENT {
+		return statErr == nil, errTempGone // with another version at to, ours may have been there before it
+	}
+	return false, err
 }
 
 func (wb *WriteBehind) toConflict(e *wbEntry, p, temp string, tuple Attrs, gen uint64) (Attrs, string, error) {
-	e.file.edited = true // the added rows are in the conflict file from here on, and never in both
 	// A later save of the same change replaces its conflict file, unless somebody has worked in it since.
 	conflict, options := e.conflictPath, hdfs.RenameOptions(hdfs.RENAME_OPTION_NONE)
 	if conflict != "" {
@@ -734,9 +734,12 @@ func (wb *WriteBehind) toConflict(e *wbEntry, p, temp string, tuple Attrs, gen u
 		suffix := fmt.Sprintf(".conflict-%s-%d", wb.fs.Clock.Now().UTC().Format("20060102T150405.000Z"), gen)
 		conflict, options = wb.conflictName(p, suffix), hdfs.RENAME_NOREPLACE
 	}
-	err := wb.renameTemp(temp, conflict, tuple, options)
-	e.conflictPath, e.conflict = conflict, tuple // also when the answer is lost: the next save looks there
-	e.file.conflictFileMade(conflict)
+	inDoubt, err := wb.renameTemp(temp, conflict, tuple, options)
+	if err == nil || inDoubt { // the next save looks there
+		e.conflictPath, e.conflict = conflict, tuple
+		e.file.edited = true // the added rows are in the conflict file from here on, and never in both
+		e.file.conflictFileMade(conflict)
+	}
 	if err != nil {
 		return Attrs{}, "", fmt.Errorf("conflict on %s, and moving ours to %s failed: %w", p, conflict, err)
 	}
