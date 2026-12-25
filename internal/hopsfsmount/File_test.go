@@ -40,7 +40,7 @@ func TestAttrWarnsWhenAKnownFileIsGoneFromTheBackend(t *testing.T) {
 
 	hdfsAccessor.EXPECT().Stat("/gone").Return(Attrs{}, syscall.ENOENT)
 	var attr fuse.Attr
-	assert.Equal(t, syscall.ENOENT, file.Attr(nil, &attr))
+	assert.Equal(t, syscall.ESTALE, file.Attr(nil, &attr))
 
 	var warnings []string
 	for _, entry := range logs.AllEntries() {
