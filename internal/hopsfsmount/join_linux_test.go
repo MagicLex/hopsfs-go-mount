@@ -739,6 +739,34 @@ func TestEveryCloseOfAWriterTellsOfTheConflict(t *testing.T) {
 	})
 }
 
+// The conflict ends with the last close. A later program that opens the other version and changes nothing
+// hears of none, also where a stat has given that version to the node that had the conflict.
+func TestAConflictEndsWithItsCopy(t *testing.T) {
+	held(t, func(t *testing.T, e *openEnv, size int) {
+		e.writeRemote("f", strings.Repeat("o", size))
+		f, err := os.OpenFile(e.local("f"), os.O_RDWR, 0)
+		require.NoError(t, err)
+		_, err = f.WriteAt([]byte("edit"), 0)
+		require.NoError(t, err)
+		theirs := strings.Repeat("t", size)
+		e.replaceRemote("f", theirs)
+		require.ErrorIs(t, f.Close(), syscall.ESTALE)
+
+		time.Sleep(2 * CacheAttrsTimeDuration)
+		_, err = os.Stat(e.local("f"))
+		require.NoError(t, err)
+		for _, flag := range []int{os.O_RDWR, os.O_RDONLY} {
+			later, err := os.OpenFile(e.local("f"), flag, 0)
+			require.NoError(t, err)
+			assert.NoError(t, later.Sync(), "a later fsync, flag %d", flag)
+			assert.NoError(t, later.Close(), "a later close, flag %d", flag)
+		}
+		got, err := os.ReadFile(e.local("f"))
+		require.NoError(t, err)
+		same(t, theirs, string(got), "f here")
+	})
+}
+
 func TestAnOutageKeepsTheJoinForTheNextSave(t *testing.T) {
 	held(t, func(t *testing.T, e *openEnv, size int) {
 		first := strings.Repeat("o", size) + "\n"

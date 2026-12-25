@@ -297,6 +297,7 @@ func (file *FileINode) closeStaging() {
 		}
 		file.fileProxy = nil
 		file.changedHere.Store(false)
+		file.conflictPath = "" // the copy that it speaks of is gone, and the next open has the other version
 		file.letGo()
 		// Note: Don't reset isDirty here - it's protected by dataMutex, not fileHandleMutex
 		// a successful flush clears it, and Release after the last handle, which both hold dataMutex
