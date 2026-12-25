@@ -158,6 +158,10 @@ func (fh *FileHandle) Write(ctx context.Context, req *fuse.WriteRequest, resp *f
 		return err
 	}
 
+	if lrwfp, ok := fh.File.fileProxy.(*LocalRWFileProxy); ok {
+		fh.File.wrote(offset, nw, lrwfp.localFile)
+	}
+
 	if offset != req.Offset && fh.File.FileSystem.invalidateData != nil {
 		// The kernel has these bytes in its page at the end it knew. It holds that page until this
 		// request is answered, so the pages go after it.

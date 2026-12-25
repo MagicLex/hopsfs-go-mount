@@ -6,6 +6,7 @@ package hopsfsmount
 import (
 	"errors"
 	"fmt"
+	"os"
 	"path"
 	"strings"
 	"sync"
@@ -264,7 +265,9 @@ func (fh *FileHandle) checkQuotaForWrite(offset int64, n int) error {
 		return nil
 	}
 	// The program was writing the file anew. A cut version never replaces the whole one on HopsFS.
-	fh.File.refused = fh.File.cut
+	if fh.File.cut {
+		fh.File.refused = fh.File.refused.and(span{offset, end})
+	}
 	logger.Warn("Write refused: the file does not fit in what is left of the quota", fh.logInfo(logger.Fields{Operation: Write, ReqOffset: offset, Bytes: n}))
 	return syscall.EDQUOT
 }
@@ -274,7 +277,37 @@ func (file *FileINode) cutTo(size int64) {
 	file.lockFileHandles()
 	defer file.unlockFileHandles()
 	file.cut = file.cut || file.loadedBase != nil && size < int64(file.loadedBase.Size)
-	file.refused = file.refused && size > 0 // it is written anew once more
+	if size == 0 { // it is written anew once more
+		file.refused = span{}
+	} else if !file.refused.empty() {
+		file.refused.from = min(file.refused.from, size)
+	}
+}
+
+// span is the bytes from one offset up to another.
+type span struct{ from, to int64 }
+
+func (s span) empty() bool { return s.to <= s.from }
+
+func (s span) and(more span) span {
+	if s.empty() {
+		return more
+	}
+	return span{min(s.from, more.from), max(s.to, more.to)}
+}
+
+// wrote takes n bytes that a program wrote at offset off the missing ones. A program that goes on after a
+// refused write, as a log does, or that tries it again leaves no gap, and its file is saved. One that
+// writes on behind the gap does not. Caller holds dataMutex.
+func (file *FileINode) wrote(offset int64, n int, localFile *os.File) {
+	gap, end := &file.refused, offset+int64(n)
+	if gap.empty() || offset > gap.from || end <= gap.from {
+		return
+	}
+	gap.from = end
+	if info, err := localFile.Stat(); err == nil && info.Size() <= end {
+		*gap = span{} // the file ends here
+	}
 }
 
 // errCut is the answer to a save of a file that was refused while it was written anew.

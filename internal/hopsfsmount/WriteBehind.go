@@ -245,7 +245,7 @@ func (wb *WriteBehind) enqueue(file *FileINode, size int64) (uint64, error) {
 		wb.mu.Unlock()
 		return 0, err
 	}
-	if e.base != nil && size < int64(e.base.Size) {
+	if e.base != nil && size < int64(e.base.Size) && file.refused.empty() {
 		wb.fs.quota.free(wb.fs.Clock.Now(), int64(e.base.Size)-size, 0) // once it lands, and again then
 	}
 	if e.counted || wb.hasRoom(size) {
@@ -543,7 +543,7 @@ var errTempGone = errors.New("the hidden upload file is gone")
 // base, or the conflict file our bytes went to, or the error. A rename of the file or a folder above it
 // may run meanwhile: then the content goes to the path the file has now.
 func (wb *WriteBehind) publish(e *wbEntry, p string, base *Attrs, gen uint64) (Attrs, string, error) {
-	if e.file.refused {
+	if !e.file.refused.empty() {
 		return Attrs{}, "", errCut
 	}
 	joins, refusedAt := 0, time.Time{}

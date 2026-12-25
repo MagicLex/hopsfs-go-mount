@@ -35,13 +35,19 @@ type quotaEnv struct {
 func (e *quotaEnv) local(name string) string  { return path.Join(e.mnt, name) }
 func (e *quotaEnv) remote(name string) string { return path.Join(e.dir, name) }
 
-func dfsadmin(t *testing.T, args ...string) {
+func dfsadmin(t *testing.T, args ...string) { startDfsadmin(t, args...)() }
+
+// startDfsadmin gives the function that waits for the command's end.
+func startDfsadmin(t *testing.T, args ...string) func() {
 	command := strings.Fields(os.Getenv("HOPSFS_TEST_DFSADMIN"))
 	if len(command) == 0 {
 		command = []string{"hdfs", "dfsadmin"}
 	}
-	out, err := exec.Command(command[0], append(command[1:], args...)...).CombinedOutput()
-	require.NoError(t, err, "%v: %s", args, out)
+	var out strings.Builder
+	cmd := exec.Command(command[0], append(command[1:], args...)...)
+	cmd.Stdout, cmd.Stderr = &out, &out
+	require.NoError(t, cmd.Start())
+	return func() { require.NoError(t, cmd.Wait(), "%v: %s", args, &out) }
 }
 
 // withQuota mounts a new folder whose quota counts for the mount. prepare fills it and sets its quota
@@ -61,9 +67,7 @@ func withQuota(t *testing.T, writeBehind bool, prepare func(e *quotaEnv), fn fun
 	withMountFS(t, e.dir, false, func(mnt string, _ HdfsAccessor, fileSystem *FileSystem) {
 		e.mnt, e.fs = mnt, fileSystem
 		prepare(e)
-		e.fs.quota.mu.Lock()
-		e.fs.quota.askedAt, e.fs.quota.till, e.fs.quota.freed, e.fs.quota.waited = time.Time{}, time.Time{}, nil, false
-		e.fs.quota.mu.Unlock()
+		e.askAgain()
 		fn(e)
 	})
 }
@@ -220,8 +224,8 @@ func TestAReadThroughAnOpenForWritingPassesWithNothingLeft(t *testing.T) {
 	})
 }
 
-// HopsFS takes a delete, and the end of a file that got shorter, off the folder's used space up to 3 s
-// later. A save in the next line passes all the same, and lands.
+// HopsFS takes a delete, and the end of a file that got shorter, off the folder's used space some
+// seconds later. A save in the next line passes all the same, and lands.
 func TestASaveRightAfterSpaceWasFreedLands(t *testing.T) {
 	for name, free := range map[string]func(e *quotaEnv) error{
 		"rm":       func(e *quotaEnv) error { return os.Remove(e.local("big")) },
@@ -282,7 +286,7 @@ func TestARefusedRewriteLeavesTheFileOnHopsFS(t *testing.T) {
 				dfsadmin(t, "-setSpaceQuota", strconv.FormatInt(used+blockSize+blockSize/2, 10), e.dir)
 			}
 			eachMode(t, prepare, func(t *testing.T, e *quotaEnv) {
-				rewrite := func() (int, error, error) {
+				rewrite := func() (int, error, error, error) {
 					f, err := os.OpenFile(e.local("data"), os.O_WRONLY|os.O_TRUNC, 0)
 					require.NoError(t, err)
 					part, written := []byte(strings.Repeat("n", 1<<20)), 0
@@ -291,17 +295,16 @@ func TestARefusedRewriteLeavesTheFileOnHopsFS(t *testing.T) {
 						n, err = f.Write(part)
 						written += n
 					}
-					return written, err, f.Close()
+					synced := f.Sync()
+					return written, err, synced, f.Close()
 				}
-				written, refused, closed := rewrite()
-				assert.Equal(t, blockSize, written)
-				assert.ErrorIs(t, refused, syscall.EDQUOT)
-				assert.ErrorIs(t, closed, syscall.EDQUOT)
+				written, refused, synced, closed := rewrite()
 				if e.fs.WB != nil {
 					unresolved, timedOut := e.fs.WB.Drain("", 30*time.Second)
-					require.False(t, timedOut)
-					require.Len(t, unresolved, 1)
-					assert.Contains(t, unresolved[0].Error, "disk quota exceeded")
+					assert.False(t, timedOut)
+					if assert.Len(t, unresolved, 1) {
+						assert.Contains(t, unresolved[0].Error, "disk quota exceeded")
+					}
 				}
 				r, err := e.ext.Open(e.remote("data"))
 				require.NoError(t, err)
@@ -311,12 +314,19 @@ func TestARefusedRewriteLeavesTheFileOnHopsFS(t *testing.T) {
 				_, err = io.ReadFull(r, start)
 				require.NoError(t, err)
 				assert.Equal(t, strings.Repeat("q", 1024), string(start))
+				assert.Equal(t, blockSize, written)
+				assert.ErrorIs(t, refused, syscall.EDQUOT)
+				assert.ErrorIs(t, synced, syscall.EDQUOT)
+				if e.fs.WB == nil { // else the fsync has said it
+					assert.ErrorIs(t, closed, syscall.EDQUOT)
+				}
 
 				dfsadmin(t, "-setSpaceQuota", "4g", e.dir)
 				time.Sleep(quotaKept + time.Second)
 				statfs(t, e.mnt)
-				written, refused, closed = rewrite()
+				written, refused, synced, closed = rewrite()
 				assert.NoError(t, refused)
+				assert.NoError(t, synced)
 				require.NoError(t, closed)
 				if e.fs.WB != nil {
 					unresolved, _ := e.fs.WB.Drain("", 3*time.Minute)
@@ -496,4 +506,69 @@ func TestAnUploadRefusedByTheQuotaIsEDQUOT(t *testing.T) {
 			assert.ErrorIs(t, write(e, "f").Close(), syscall.EDQUOT)
 		})
 	})
+}
+
+// A log is written over the one of the run before, and the quota refuses one of its lines. The program goes
+// on once there is room, or tries the line again. The log that it has written is saved. One with a gap,
+// where a program wrote on behind the refused bytes, is not, and the older log stays.
+func TestAProgramThatGoesOnAfterARefusedWriteIsSaved(t *testing.T) {
+	for name, c := range map[string]struct {
+		next string
+		at   int64
+		want string
+	}{
+		"goes on":          {"line 2\n", 7, "line 0\nline 2\n"},
+		"goes on, shorter": {"2\n", 7, "line 0\n2\n"},
+		"tries again":      {"line one\n", 7, "line 0\nline one\n"},
+		"leaves a gap":     {"line 2\n", 16, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			eachMode(t, nothingLeft, func(t *testing.T, e *quotaEnv) {
+				old, err := e.ext.ReadFile(e.remote("keep"))
+				require.NoError(t, err)
+				used := e.usage().SpaceConsumed()
+				dfsadmin(t, "-setSpaceQuota", "1g", e.dir)
+				e.askAgain()
+				statfs(t, e.mnt) // there is room, for a minute
+				// Started before the file is open: a child closes its own copy of the file, which saves it.
+				full := startDfsadmin(t, "-setSpaceQuota", strconv.FormatInt(used-1, 10), e.dir)
+				f, err := os.OpenFile(e.local("keep"), os.O_WRONLY|os.O_TRUNC, 0)
+				require.NoError(t, err)
+				defer f.Close()
+				_, err = f.WriteString("line 0\n")
+				require.NoError(t, err)
+				full()
+				e.askAgain()
+				_, err = f.WriteString("line one\n")
+				require.ErrorIs(t, err, syscall.EDQUOT)
+				assert.ErrorIs(t, f.Sync(), syscall.EDQUOT, "with a line missing")
+
+				dfsadmin(t, "-setSpaceQuota", "1g", e.dir)
+				e.askAgain()
+				_, err = f.WriteAt([]byte(c.next), c.at)
+				require.NoError(t, err)
+				want := c.want
+				if want == "" {
+					want = string(old)
+					assert.ErrorIs(t, f.Sync(), syscall.EDQUOT)
+				} else {
+					assert.NoError(t, f.Sync())
+				}
+				f.Close()
+				if e.fs.WB != nil {
+					e.fs.WB.Drain("", 30*time.Second)
+				}
+				b, err := e.ext.ReadFile(e.remote("keep"))
+				require.NoError(t, err)
+				assert.True(t, want == string(b), "on HopsFS: %d bytes, first %.20q", len(b), b)
+			})
+		})
+	}
+}
+
+// askAgain has the mount forget the quota it knows.
+func (e *quotaEnv) askAgain() {
+	e.fs.quota.mu.Lock()
+	defer e.fs.quota.mu.Unlock()
+	e.fs.quota.askedAt, e.fs.quota.till, e.fs.quota.freed, e.fs.quota.waited = time.Time{}, time.Time{}, nil, false
 }

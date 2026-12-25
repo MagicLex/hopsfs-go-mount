@@ -60,7 +60,7 @@ type FileINode struct {
 	onHopsFS         int64         // the local copy's bytes up to here are in a version on HopsFS, and those behind it were added here; set as loadedBase is
 	edited           bool          // the local copy has had another change than an append since it was a version on HopsFS; set as loadedBase is
 	cut              bool          // a program made the file shorter than HopsFS has it, to write it anew; protected by dataMutex
-	refused          bool          // and the quota refused one of those writes, so no save of it lands; protected by dataMutex
+	refused          span          // the bytes of it that the quota refused and that are still missing, so no save of it lands
 	sharedUntil      time.Time     // until then an open beside another one shares its copy unasked (protected by fileHandleMutex)
 	trackedNode
 
@@ -372,7 +372,7 @@ func (file *FileINode) flushToDFS(operation string) error {
 		}
 		file.isDirty = false
 		_, err = wb.enqueue(file, size)
-		if err == nil && file.refused {
+		if err == nil && !file.refused.empty() {
 			err = syscall.EDQUOT
 		}
 		return err
@@ -394,7 +394,7 @@ func (file *FileINode) flushToDFS(operation string) error {
 		return nil
 	}
 
-	if file.refused {
+	if !file.refused.empty() {
 		return syscall.EDQUOT // see errCut
 	}
 
