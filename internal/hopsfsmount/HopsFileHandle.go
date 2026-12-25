@@ -52,10 +52,11 @@ func (fh *FileHandle) Truncate(size int64) error {
 
 	// as an optimization the file is initially opened in readonly mode. The upgrade only loads
 	// the content, and sets the base admit registers.
-	err := fh.File.upgradeHandleForWriting(fh, Truncate)
+	err := fh.File.upgradeHandleForWriting(fh, Truncate, false)
 	if err != nil {
 		return err
 	}
+	fh.File.edited = true
 	if wb := fh.File.FileSystem.WB; wb != nil {
 		if err := wb.admit(fh.File); err != nil {
 			return err
@@ -123,7 +124,8 @@ func (fh *FileHandle) Write(ctx context.Context, req *fuse.WriteRequest, resp *f
 	// as an optimization the file is initially opened in readonly mode. The upgrade only loads
 	// the content, and sets the base admit registers. A failed upgrade leaves the read only
 	// proxy, whose WriteAt is fatal, so its error must go back to the caller instead of into WriteAt.
-	if err := fh.File.upgradeHandleForWriting(fh, Write); err != nil {
+	adds := req.FileFlags&fuse.OpenAppend != 0 && req.Flags&fuse.WriteCache == 0
+	if err := fh.File.upgradeHandleForWriting(fh, Write, adds); err != nil {
 		logger.Error("Failed to upgrade file handle for writing", fh.logInfo(logger.Fields{Operation: Write, Error: err}))
 		return err
 	}
@@ -134,7 +136,9 @@ func (fh *FileHandle) Write(ctx context.Context, req *fuse.WriteRequest, resp *f
 	}
 
 	offset := req.Offset
-	if lrwfp, ok := fh.File.fileProxy.(*LocalRWFileProxy); ok && req.FileFlags&fuse.OpenAppend != 0 && req.Flags&fuse.WriteCache == 0 {
+	if !adds {
+		fh.File.edited = true
+	} else if lrwfp, ok := fh.File.fileProxy.(*LocalRWFileProxy); ok {
 		// The kernel puts an append at the end it knows, which another client may have moved.
 		info, err := lrwfp.localFile.Stat()
 		if err != nil {

@@ -57,6 +57,9 @@ type FileINode struct {
 	isDirty          bool          // tracks if file has unflushed writes (protected by dataMutex)
 	pendingDFSWriter HdfsWriter    // Writer from initial create, reused on first flush to avoid redundant Remove+Recreate
 	loadedBase       *Attrs        // HopsFS status the staged content was loaded from, or landed as; set while loading (no writer yet), then under dataMutex
+	onHopsFS         int64         // the local copy's bytes up to here are in a version on HopsFS, and those behind it were added here; set as loadedBase is
+	edited           bool          // the local copy has had another change than an append since it was a version on HopsFS; set as loadedBase is
+	sharedUntil      time.Time     // until then an open beside another one shares its copy unasked (protected by fileHandleMutex)
 	trackedNode
 
 	// The file's name was deleted, or given to another file by a rename, through this mount. What
@@ -135,6 +138,7 @@ func (file *FileINode) Attr(ctx context.Context, a *fuse.Attr) error {
 // Responds to the FUSE file open request (creates new file handle)
 // Lock order: fileMutex (2) → fileHandleMutex (1) via NewFileHandle
 func (file *FileINode) Open(ctx context.Context, req *fuse.OpenRequest, resp *fuse.OpenResponse) (fs.Handle, error) {
+	file.joinBesideWriter()
 	file.lockFile()
 	defer file.unlockFile()
 
@@ -756,9 +760,10 @@ func (file *FileINode) truncateWithoutHandle(ctx context.Context, size int64) er
 
 	file.lockData()
 	defer file.unlockData()
-	if err := file.upgradeHandleForWriting(own, Truncate); err != nil {
+	if err := file.upgradeHandleForWriting(own, Truncate, false); err != nil {
 		return err
 	}
+	file.edited = true
 	if wb := file.FileSystem.WB; wb != nil {
 		if err := wb.admit(file); err != nil {
 			return err
@@ -961,13 +966,19 @@ func (file *FileINode) downloadToStaging(stagingFile *os.File, operation string,
 // When this mount renamed or deleted the file during the copy, it starts again: under the file's
 // new name, or from the reader. When another client gave the name to another file, it is ESTALE:
 // the change has no file on HopsFS that it could go to.
-func (file *FileINode) stagingForWrite(reader ReadSeekCloser) (*os.File, error) {
+//
+// alone: the write is an append of the one handle that holds the file, and that handle cannot read. It
+// goes behind whatever file has the name now.
+func (file *FileINode) stagingForWrite(reader ReadSeekCloser, alone bool) (*os.File, error) {
 	for {
 		if file.unlinked.Load() {
 			return file.stagingFromReader(reader, Open)
 		}
-		absPath := file.AbsolutePath()
-		stagingFile, err := file.createStagingFile(Open, true, fileID(reader))
+		absPath, inode := file.AbsolutePath(), fileID(reader)
+		if alone {
+			inode = 0
+		}
+		stagingFile, err := file.createStagingFile(Open, true, inode)
 		if err == nil || !file.unlinked.Load() && file.AbsolutePath() == absPath {
 			return stagingFile, err
 		}
@@ -1039,10 +1050,17 @@ func (file *FileINode) NewFileHandle(existsInDFS bool, flags fuse.OpenFlags) (*F
 		if err != nil {
 			return nil, err
 		}
-		fh.File.fileProxy = &LocalRWFileProxy{localFile: stagingFile, file: file}
+		if err := file.setLocalCopy(stagingFile); err != nil {
+			stagingFile.Close()
+			return nil, err
+		}
 		logger.Info("Opened file, RW handle", fh.logInfo(logger.Fields{Operation: operation, Flags: fh.fileFlags}))
 	} else {
 		readable := !flags.IsWriteOnly()
+		if file.fileProxy != nil && file.savedByAnother() {
+			file.leaveFolder()
+			return nil, syscall.ESTALE // the kernel looks the name up again and gets a new node
+		}
 		if file.fileProxy != nil {
 			if readable {
 				if err := file.checkReadAccess(file.AbsolutePath()); err != nil {
@@ -1068,7 +1086,10 @@ func (file *FileINode) NewFileHandle(existsInDFS bool, flags fuse.OpenFlags) (*F
 						localFile.Close()
 						return nil, err
 					}
-					fh.File.fileProxy = &LocalRWFileProxy{localFile: localFile, file: file}
+					if err := file.setLocalCopy(localFile); err != nil {
+						localFile.Close()
+						return nil, err
+					}
 				}
 			}
 
@@ -1095,6 +1116,7 @@ func (file *FileINode) NewFileHandle(existsInDFS bool, flags fuse.OpenFlags) (*F
 				fh.File.fileProxy = &RemoteROFileProxy{hdfsReader: reader, file: file}
 				logger.Info("Opened file, RO handle", fh.logInfo(logger.Fields{Operation: operation, Flags: fh.fileFlags}))
 			}
+			file.sharedUntil = file.FileSystem.Clock.Now().Add(CacheAttrsTimeDuration)
 		}
 	}
 
@@ -1166,7 +1188,7 @@ func (file *FileINode) checkReadAccess(absPath string) error {
 // changes RO file handle to RW
 // Lock order: fileHandleMutex (1) alone
 // Called from Write/Truncate which hold dataMutex (3), so order is: dataMutex (3) → fileHandleMutex (1)
-func (file *FileINode) upgradeHandleForWriting(me *FileHandle, operation string) error {
+func (file *FileINode) upgradeHandleForWriting(me *FileHandle, operation string, adds bool) error {
 	file.lockFileHandles()
 	defer file.unlockFileHandles()
 
@@ -1198,14 +1220,16 @@ func (file *FileINode) upgradeHandleForWriting(me *FileHandle, operation string)
 		// the staging copy cannot be made: the file stays readable and a later
 		// write tries the switch again.
 		file.fileProxy = nil
-		stagingFile, err := file.stagingForWrite(remoteROFileProxy.hdfsReader)
+		stagingFile, err := file.stagingForWrite(remoteROFileProxy.hdfsReader, adds && len(file.activeHandles) == 1 && me.fileFlags.IsWriteOnly())
+		if err == nil {
+			err = file.setLocalCopy(stagingFile)
+		}
 		if err != nil {
 			file.fileProxy = remoteROFileProxy
 			return err
 		}
 
 		remoteROFileProxy.hdfsReader.Close() // close this read only handle
-		file.fileProxy = &LocalRWFileProxy{localFile: stagingFile, file: file}
 		logger.Info("Open handle upgrade to support RW ", file.logInfo(logger.Fields{Operation: operation}))
 		return nil
 	}

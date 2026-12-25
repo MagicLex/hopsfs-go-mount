@@ -459,6 +459,14 @@ func (wb *WriteBehind) publishGen(e *wbEntry, p string, base *Attrs, gen uint64,
 	if err == nil {
 		tuple, conflictPath, err = wb.publish(e, p, base, gen)
 	}
+	if err == nil && conflictPath == "" {
+		// The copy may be a newer one than before the upload (join). All of it is on HopsFS now.
+		if stagedMtime, err = file.stagedMtime(); err == nil {
+			file.onHopsFS, file.edited = int64(tuple.Size), false
+		}
+	} else if conflictPath != "" {
+		file.edited = true // the added rows are in the conflict file, and never in both
+	}
 
 	wb.mu.Lock()
 	switch {
@@ -490,7 +498,9 @@ func (wb *WriteBehind) publishGen(e *wbEntry, p string, base *Attrs, gen uint64,
 	wb.mu.Unlock()
 
 	if landed {
+		file.lockFileHandles()
 		file.loadedBase = &tuple
+		file.unlockFileHandles()
 		file.changing()
 		file.landed(tuple, stagedMtime)
 		wb.releaseIfClean(file, e)
@@ -526,8 +536,15 @@ var errTempGone = errors.New("the hidden upload file is gone")
 // base, or the conflict file our bytes went to, or the error. A rename of the file or a folder above it
 // may run meanwhile: then the content goes to the path the file has now.
 func (wb *WriteBehind) publish(e *wbEntry, p string, base *Attrs, gen uint64) (Attrs, string, error) {
+	joins := 0
 	for write := 1; ; write++ {
-		tuple, conflict, err := wb.publishOnce(e, p, base, gen)
+		tuple, conflict, err := wb.publishOnce(e, p, base, gen, joins < joinsPerSave)
+		if err == errJoined {
+			joins++
+			write--
+			base = e.file.loadedBase
+			continue
+		}
 		if !errors.Is(err, errTempGone) || write == wbTempWrites {
 			return tuple, conflict, err
 		}
@@ -578,7 +595,7 @@ func (wb *WriteBehind) pathAfterMoves(e *wbEntry) (string, bool) {
 	return e.path, true
 }
 
-func (wb *WriteBehind) publishOnce(e *wbEntry, p string, base *Attrs, gen uint64) (Attrs, string, error) {
+func (wb *WriteBehind) publishOnce(e *wbEntry, p string, base *Attrs, gen uint64, mayJoin bool) (Attrs, string, error) {
 	file := e.file
 	file.lockFileHandles()
 	lrwfp, ok := file.fileProxy.(*LocalRWFileProxy)
@@ -632,7 +649,7 @@ func (wb *WriteBehind) publishOnce(e *wbEntry, p string, base *Attrs, gen uint64
 			return tuple, "", nil // the path has our bytes already
 		}
 		if err == syscall.ENOENT || !sameVersion(current, *base) {
-			return wb.toConflict(file, p, temp, tuple, gen)
+			return wb.joinOrConflict(e, p, temp, tuple, gen, mayJoin && err == nil, lrwfp)
 		}
 		if err := wb.renameTemp(temp, p, tuple, hdfs.RENAME_OPTION_NONE); err != nil {
 			return Attrs{}, "", err
@@ -646,11 +663,26 @@ func (wb *WriteBehind) publishOnce(e *wbEntry, p string, base *Attrs, gen uint64
 			if current, statErr := wb.fs.getDFSConnector().Stat(p); statErr == nil && sameVersion(current, tuple) {
 				return tuple, "", nil
 			}
-			return wb.toConflict(file, p, temp, tuple, gen)
+			return wb.joinOrConflict(e, p, temp, tuple, gen, mayJoin, lrwfp)
 		}
 		return Attrs{}, "", err
 	}
 	return tuple, "", nil
+}
+
+// joinOrConflict: another client saved the file. Rows added here go behind that version, and the save
+// starts again (errJoined). Any other change goes to the conflict file. Caller holds file.dataMutex.
+func (wb *WriteBehind) joinOrConflict(e *wbEntry, p, temp string, tuple Attrs, gen uint64, mayJoin bool, lrwfp *LocalRWFileProxy) (Attrs, string, error) {
+	if mayJoin {
+		_, err := e.file.join(p, lrwfp)
+		if err == nil {
+			return Attrs{}, "", errJoined
+		}
+		if err != errNotJoined && err != syscall.EFBIG && err != syscall.ENOENT && err != syscall.ENOTSUP {
+			return Attrs{}, "", err // tried again at the next save
+		}
+	}
+	return wb.toConflict(e, p, temp, tuple, gen)
 }
 
 // renameTemp gives the temp the name to. When the temp is gone, or the answer was lost, it looks whether
@@ -669,11 +701,15 @@ func (wb *WriteBehind) renameTemp(temp, to string, tuple Attrs, options hdfs.Ren
 	return err
 }
 
-func (wb *WriteBehind) toConflict(file *FileINode, p, temp string, tuple Attrs, gen uint64) (Attrs, string, error) {
-	suffix := fmt.Sprintf(".conflict-%s-%d", wb.fs.Clock.Now().UTC().Format("20060102T150405.000Z"), gen)
-	conflict := path.Join(path.Dir(p), nameWithSuffix(path.Base(p), suffix))
-	err := wb.renameTemp(temp, conflict, tuple, hdfs.RENAME_NOREPLACE)
-	file.conflictFileMade(conflict)
+func (wb *WriteBehind) toConflict(e *wbEntry, p, temp string, tuple Attrs, gen uint64) (Attrs, string, error) {
+	// A later save of the same change replaces its conflict file.
+	conflict, options := e.conflictPath, hdfs.RenameOptions(hdfs.RENAME_OPTION_NONE)
+	if conflict == "" {
+		suffix := fmt.Sprintf(".conflict-%s-%d", wb.fs.Clock.Now().UTC().Format("20060102T150405.000Z"), gen)
+		conflict, options = wb.conflictName(p, suffix), hdfs.RENAME_NOREPLACE
+	}
+	err := wb.renameTemp(temp, conflict, tuple, options)
+	e.file.conflictFileMade(conflict)
 	if err != nil {
 		return Attrs{}, "", fmt.Errorf("conflict on %s, and moving ours to %s failed: %w", p, conflict, err)
 	}
