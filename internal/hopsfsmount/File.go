@@ -658,9 +658,7 @@ func (file *FileINode) Fsync(ctx context.Context, req *fuse.FsyncRequest) error 
 	file.waitForFsync(ctx)
 	file.lockData()
 	defer file.unlockData()
-	file.joinUntil = file.FileSystem.Clock.Now().Add(fsyncJoinsFor)
 	err := file.flushToDFS(Fsync)
-	file.joinUntil = time.Time{}
 	if err == nil && file.conflictPath != "" {
 		err = syscall.ESTALE // as tellWriter: the kernel does not say which handle asks
 	}
