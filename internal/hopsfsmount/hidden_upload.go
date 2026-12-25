@@ -4,9 +4,11 @@
 package hopsfsmount
 
 import (
+	"cmp"
 	"crypto/rand"
 	"crypto/sha256"
 	"fmt"
+	"os"
 	"path"
 	"regexp"
 	"strings"
@@ -64,6 +66,12 @@ type hiddenUpload struct {
 	made   Attrs // with their mode, owner and group
 }
 
+// modeAndOwner is what a program here changed: a nil or empty one was left alone.
+type modeAndOwner struct {
+	mode        *os.FileMode
+	user, group string
+}
+
 func (h *hiddenUpload) path() string { return path.Join(h.folder.AbsolutePath(), h.name) }
 
 // createHidden makes the hidden file of this file's next save. Its name has a number of the node, as
@@ -82,6 +90,7 @@ func (file *FileINode) createHidden() (*hiddenUpload, HdfsWriter, error) {
 	}
 	name, folder := file.nameAndParent()
 	cached := file.attrs()
+	file.setSince = modeAndOwner{}
 	h := &hiddenUpload{folder: folder, made: cached, name: fmt.Sprintf("%s%08x-%s", hiddenPrefix(name), file.saveNumber, mountTag())}
 	create := func() (HdfsWriter, error) {
 		return file.FileSystem.getDFSConnector().CreateFileWithGroup(h.path(), cached.Mode, true, cached.DFSGroupName)
@@ -103,14 +112,17 @@ func (file *FileINode) takeName(h *hiddenUpload, w HdfsWriter) error {
 	}
 	defer file.holdPath()()
 	connector := file.FileSystem.getDFSConnector
-	now := file.attrs() // changed since, on the name's old file
-	if now.Mode != h.made.Mode {
-		if err := connector().Chmod(h.path(), now.Mode); err != nil {
+	// Only what was changed here since, on the name's old file. The cached attributes can be those of
+	// another client's file, and only a superuser gives a file to another owner.
+	set := file.setSince
+	if set.mode != nil && *set.mode != h.made.Mode {
+		if err := connector().Chmod(h.path(), *set.mode); err != nil {
 			return uploadGone(err)
 		}
 	}
-	if now.DFSUserName != h.made.DFSUserName || now.DFSGroupName != h.made.DFSGroupName {
-		if err := connector().Chown(h.path(), now.DFSUserName, now.DFSGroupName); err != nil {
+	user, group := cmp.Or(set.user, GetConnectionUser()), cmp.Or(set.group, h.made.DFSGroupName)
+	if user != GetConnectionUser() || group != h.made.DFSGroupName {
+		if err := connector().Chown(h.path(), user, group); err != nil {
 			return uploadGone(err)
 		}
 	}
@@ -165,7 +177,7 @@ func (filesystem *FileSystem) removeLeft(dir string, entries []Attrs, atMost int
 	return gone
 }
 
-// removeHiddenFile deletes a hidden file of another mount, when it is still the one that was listed:
+// removeHiddenFile deletes a hidden file that a mount left, when it is still the one that was listed:
 // HopsFS deletes by name, and a mount uses a name again.
 func (filesystem *FileSystem) removeHiddenFile(dir string, a Attrs) bool {
 	p := path.Join(dir, a.Name)
@@ -177,10 +189,10 @@ func (filesystem *FileSystem) removeHiddenFile(dir string, a Attrs) bool {
 		err = filesystem.getDFSConnector().Remove(p)
 	}
 	if err != nil && err != syscall.ENOENT {
-		logger.Warn("The hidden file of another mount stays", logger.Fields{Operation: Remove, Path: p, Error: err})
+		logger.Warn("A hidden file that no save needs stays", logger.Fields{Operation: Remove, Path: p, Error: err})
 		return false
 	}
-	logger.Info("Deleted the hidden file of another mount", logger.Fields{Operation: Remove, Path: p, FileSize: a.Size})
+	logger.Info("Deleted a hidden file that no save needs", logger.Fields{Operation: Remove, Path: p, FileSize: a.Size})
 	return true
 }
 
