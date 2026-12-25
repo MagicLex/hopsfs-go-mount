@@ -6,6 +6,8 @@ github.com/MagicLex/hopsfs-go-client/v2 v2.6.3-0.20261223095718-c389d5754f0b h1:
 github.com/MagicLex/hopsfs-go-client/v2 v2.6.3-0.20261223095718-c389d5754f0b/go.mod h1:gDgguXVzMeHxKjFt5iv414mETvTjmF4D6RwjlG91mwE=
 github.com/MagicLex/hopsfs-go-client/v2 v2.6.3-0.20261225135157-bb2398cf5c16 h1:rseoR2F4AGPzmkRUtBU65M45FqLBd1sGmRRP3MYXKwc=
 github.com/MagicLex/hopsfs-go-client/v2 v2.6.3-0.20261225135157-bb2398cf5c16/go.mod h1:gDgguXVzMeHxKjFt5iv414mETvTjmF4D6RwjlG91mwE=
+github.com/MagicLex/hopsfs-go-client/v2 v2.6.3-0.20261225150200-1e07e8744342 h1:8zi6yrVT92PA7kNDuFyuQ2HO9zJuUg3Yo2v1+sWvB+8=
+github.com/MagicLex/hopsfs-go-client/v2 v2.6.3-0.20261225150200-1e07e8744342/go.mod h1:gDgguXVzMeHxKjFt5iv414mETvTjmF4D6RwjlG91mwE=
 github.com/Microsoft/go-winio v0.5.2/go.mod h1:WpS1mjBmmwHBEWmogvA2mj8546UReBk4v8QkMxJ6pZY=
 github.com/Microsoft/go-winio v0.6.2 h1:F2VQgta7ecxGYO8k3ZZz3RS8fVIXVxONVUPlNERoyfY=
 github.com/Microsoft/go-winio v0.6.2/go.mod h1:yd8OoFMLzJbo9gZq8j5qaps8bJ9aShtEA8Ipt1oGCvU=

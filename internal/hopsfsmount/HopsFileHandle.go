@@ -126,6 +126,9 @@ func (fh *FileHandle) Write(ctx context.Context, req *fuse.WriteRequest, resp *f
 		}
 		offset = info.Size()
 	}
+	if err := fh.checkQuotaForWrite(offset, len(req.Data)); err != nil {
+		return err
+	}
 	nw, err := fh.File.fileProxy.WriteAt(req.Data, offset)
 	resp.Size = nw
 	fh.totalBytesWritten += int64(nw)

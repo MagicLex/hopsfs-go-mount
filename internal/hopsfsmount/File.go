@@ -339,7 +339,6 @@ func (file *FileINode) markDirty() {
 // Flushes file to DFS if dirty
 // Lock order: dataMutex (3) held by caller → fileHandleMutex (1) via flushAttempt
 func (file *FileINode) flushToDFS(operation string) error {
-	const quotaWaits = 5 // attempts, a second apart: HopsFS counts a delete in the quota up to 3 s later
 	file.flushes++
 	if file.unlinked.Load() {
 		file.isDirty = false
@@ -369,7 +368,7 @@ func (file *FileINode) flushToDFS(operation string) error {
 	defer file.InvalidateMetadataCache()
 
 	op := file.FileSystem.RetryPolicy.StartOperation()
-	asked, waits := false, 0 // for room in the quota
+	asked, waits := false, int(quotaCounted/time.Second) // for room in the quota
 	for {
 		if file.unlinked.Load() { // since the attempt before
 			file.isDirty = false
@@ -383,11 +382,9 @@ func (file *FileINode) flushToDFS(operation string) error {
 		}
 		if err == syscall.EDQUOT {
 			if !asked && file.makeRoom() {
-				waits = quotaWaits
+				file.FileSystem.quota.freed(file.FileSystem.Clock.Now())
 			}
-			if asked = true; waits > 0 {
-				waits--
-				time.Sleep(time.Second)
+			if asked = true; file.waitForRoom(&waits) {
 				continue
 			}
 			logger.Error("The quota has no room for this save, in bytes or in files. The file on HopsFS counts until the new one is whole, so that it is not lost", file.logInfo(logger.Fields{Operation: operation}))

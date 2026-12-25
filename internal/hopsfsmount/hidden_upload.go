@@ -116,13 +116,13 @@ func (file *FileINode) takeName(h *hiddenUpload, w HdfsWriter) error {
 	}
 	name := file.AbsolutePath()
 	err := connector().Rename2(h.path(), name, hdfs.RENAME_OPTION_NONE)
-	if err == nil {
-		return nil
+	if err != nil {
+		if landed, statErr := connector().Stat(name); statErr != nil || landed.FileID != w.FileID() {
+			return uploadGone(err)
+		} // else HopsFS made the rename and its answer was lost
 	}
-	if landed, statErr := connector().Stat(name); statErr == nil && landed.FileID == w.FileID() {
-		return nil // HopsFS made the rename and its answer was lost
-	}
-	return uploadGone(err)
+	file.FileSystem.quota.freed(file.FileSystem.Clock.Now()) // what the old file held
+	return nil
 }
 
 // uploadGone has the save start again when its hidden file is gone, as after another client's rename of
