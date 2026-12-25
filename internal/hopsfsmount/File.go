@@ -422,7 +422,7 @@ func (file *FileINode) flushToDFS(operation string) error {
 			if asked = true; file.waitForRoom(&waits) {
 				continue
 			}
-			logger.Error("The quota has no room for this save, in bytes or in files. The file on HopsFS counts until the new one is whole, so that it is not lost", file.logInfo(logger.Fields{Operation: operation}))
+			logger.Error("Save refused. "+file.FileSystem.noRoomMessage(file.sizeToSave())+". The file on HopsFS stays, and counts until the new one is whole", file.logInfo(logger.Fields{Operation: operation}))
 		}
 		if err == io.EOF || IsSuccessOrNonRetriableError(err) || !op.ShouldRetry("Flush() %s", err) {
 			if err == nil {

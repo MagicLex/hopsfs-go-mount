@@ -4,6 +4,7 @@
 package hopsfsmount
 
 import (
+	"fmt"
 	"os"
 	"path"
 	"strings"
@@ -54,10 +55,20 @@ func (q DirQuota) noRoomFor(size int64) bool {
 	if q.SpaceQuota < 0 {
 		return false
 	}
-	if size <= hdfs.MaxSmallFileSize || q.Block <= 0 {
+	if q.isSmall(size) {
 		return q.left() == 0
 	}
-	return (size+q.Block-1)/q.Block*q.Block*q.Replication > q.left()
+	return q.needs(size) > q.left()
+}
+
+func (q DirQuota) isSmall(size int64) bool { return size <= hdfs.MaxSmallFileSize || q.Block <= 0 }
+
+// needs is what HopsFS counts for the upload of a file of size bytes.
+func (q DirQuota) needs(size int64) int64 {
+	if q.isSmall(size) {
+		return size
+	}
+	return (size + q.Block - 1) / q.Block * q.Block * q.Replication
 }
 
 func (q DirQuota) kept() time.Duration {
@@ -234,6 +245,23 @@ func (c *quotaCache) renew(fs *FileSystem, folder string, since time.Time) <-cha
 	return renewed
 }
 
+// noRoomMessage says for the log what a refused file of size bytes needs and what is left.
+func (fs *FileSystem) noRoomMessage(size int64) string {
+	c, folder, now := &fs.quota, fs.quotaFolder(), fs.Clock.Now()
+	answer, askedAt, _ := c.get()
+	if folder != "" && now.Sub(askedAt) >= quotaFresh {
+		answer = c.ask(fs, folder, askedAt)
+	}
+	answer = c.withFreed(answer, now)
+	switch {
+	case answer.NameQuota >= 0 && answer.Names >= answer.NameQuota:
+		return fmt.Sprintf("The project has no room for one more file: it has %d files and folders of %d", answer.Names, answer.NameQuota)
+	case answer.SpaceQuota >= 0:
+		return fmt.Sprintf("The project's storage has no room for this file: it needs %d bytes, and %d of %d are free", answer.needs(size), answer.left(), answer.SpaceQuota)
+	}
+	return "The project's quota has no room for this file"
+}
+
 // checkQuotaForCreate is EDQUOT for a create of a new name when nothing is left. A name that HopsFS
 // has goes on: the kernel is sent back to look it up, and opens it.
 func (fs *FileSystem) checkQuotaForCreate(p string) error {
@@ -266,7 +294,7 @@ func (fh *FileHandle) checkQuotaForWrite(offset int64, n int) error {
 	if fh.File.cut {
 		fh.File.refused = fh.File.refused.and(span{offset, end})
 	}
-	logger.Warn("Write refused: the file does not fit in what is left of the quota", fh.logInfo(logger.Fields{Operation: Write, ReqOffset: offset, Bytes: n}))
+	logger.Warn("Write refused. "+fh.File.FileSystem.noRoomMessage(end), fh.logInfo(logger.Fields{Operation: Write, ReqOffset: offset, Bytes: n}))
 	return syscall.EDQUOT
 }
 
@@ -321,14 +349,7 @@ func (file *FileINode) sizeOnHopsFS() int64 {
 // and tells whether it has. waits is how many seconds there are left. Must be called with dataMutex held
 func (file *FileINode) waitForRoom(waits *int) bool {
 	c, folder := &file.FileSystem.quota, file.FileSystem.quotaFolder()
-	size := int64(file.attrs().Size) // of the version before, when the file was written anew
-	file.lockFileHandles()
-	if lrwfp, ok := file.fileProxy.(*LocalRWFileProxy); ok {
-		if info, err := lrwfp.localFile.Stat(); err == nil {
-			size = info.Size()
-		}
-	}
-	file.unlockFileHandles()
+	size := file.sizeToSave()
 	for *waits > 0 && c.freedLately(file.FileSystem.Clock.Now()) {
 		*waits--
 		time.Sleep(time.Second)
@@ -341,4 +362,18 @@ func (file *FileINode) waitForRoom(waits *int) bool {
 
 func inScope(p, prefix string) bool {
 	return prefix == "" || prefix == "/" || p == prefix || strings.HasPrefix(p, strings.TrimSuffix(prefix, "/")+"/")
+}
+
+// sizeToSave is the size of the local copy. The attributes have that of the version before, when the file
+// was written anew.
+func (file *FileINode) sizeToSave() int64 {
+	size := int64(file.attrs().Size)
+	file.lockFileHandles()
+	defer file.unlockFileHandles()
+	if lrwfp, ok := file.fileProxy.(*LocalRWFileProxy); ok {
+		if info, err := lrwfp.localFile.Stat(); err == nil {
+			size = info.Size()
+		}
+	}
+	return size
 }

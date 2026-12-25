@@ -9,6 +9,7 @@ package hopsfsmount
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -20,6 +21,8 @@ import (
 	"time"
 
 	"github.com/colinmarc/hdfs/v2"
+	"github.com/sirupsen/logrus"
+	logtest "github.com/sirupsen/logrus/hooks/test"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -324,6 +327,45 @@ func TestAnUploadRefusedByTheQuotaIsEDQUOT(t *testing.T) {
 		return f
 	}
 	withQuota(t, prepare, func(e *quotaEnv) { assert.ErrorIs(t, write(e, "f").Close(), syscall.EDQUOT) })
+}
+
+// The program gets an error number. The mount's log has what the save needs and what is free, or that the
+// project has too many files.
+func TestARefusedSaveNamesItsSizeInTheLog(t *testing.T) {
+	prepare := func(e *quotaEnv) {
+		dfsadmin(t, "-setSpaceQuota", "1g", e.dir)
+		e.put("f", keepSize)
+		e.recorded(keepSize)
+	}
+	refused := func(e *quotaEnv, limit ...string) string {
+		statfs(t, e.mnt) // the mount still goes by this answer at the write
+		dfsadmin(t, append(limit, e.dir)...)
+		f, err := os.OpenFile(e.local("f"), os.O_WRONLY|os.O_TRUNC, 0)
+		require.NoError(t, err)
+		_, err = f.WriteString(strings.Repeat("x", keepSize))
+		require.NoError(t, err)
+		log := logtest.NewGlobal()
+		defer logrus.StandardLogger().ReplaceHooks(logrus.LevelHooks{})
+		require.ErrorIs(t, f.Close(), syscall.EDQUOT)
+		var lines []string
+		for _, entry := range log.AllEntries() {
+			lines = append(lines, entry.Message)
+		}
+		return strings.Join(lines, "\n")
+	}
+	t.Run("bytes", func(t *testing.T) {
+		withQuota(t, prepare, func(e *quotaEnv) {
+			log, q := refused(e, "-setSpaceQuota", "10m"), e.fs.dirQuota()
+			assert.Contains(t, log, fmt.Sprintf("it needs %d bytes, and %d of %d are free", blockSize*q.Replication, 10<<20-q.SpaceUsed, 10<<20))
+		})
+	})
+	t.Run("files", func(t *testing.T) {
+		withQuota(t, prepare, func(e *quotaEnv) {
+			names := e.fs.dirQuota().Names
+			log := refused(e, "-setQuota", strconv.FormatInt(names, 10))
+			assert.Contains(t, log, fmt.Sprintf("it has %d files and folders of %d", names, names))
+		})
+	})
 }
 
 // A program writes a file anew, and the new version does not fit. The one on HopsFS stays whole, whether
