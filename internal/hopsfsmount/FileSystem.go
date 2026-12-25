@@ -45,6 +45,7 @@ type FileSystem struct {
 	virtualRootCollisionsLock sync.RWMutex        // guards virtualRootCollisions
 	tracker                   *nodeTracker        // which nodes the kernel holds, and removal of the others
 	invalidateAttr            func(fs.Node) error // tells the kernel that a node's attributes have changed, nil when not served
+	invalidateData            func(fs.Node) error // has it drop the node's pages too, and waits for those in use
 	root                      *DirINode           // the root the server walks; the control socket walks the same tree
 	rootOnce                  sync.Once
 	drains                    atomic.Uint64 // raised by each drain: no "not found" from before it holds
@@ -122,6 +123,7 @@ func (filesystem *FileSystem) Serve(conn *fuse.Conn) error {
 	server := fs.New(conn, nil)
 	filesystem.tracker.start(server.InvalidateEntry)
 	filesystem.invalidateAttr = attrInvalidator(server)
+	filesystem.invalidateData = server.InvalidateNodeData
 	return server.Serve(filesystem)
 }
 

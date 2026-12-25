@@ -133,7 +133,17 @@ func (fh *FileHandle) Write(ctx context.Context, req *fuse.WriteRequest, resp *f
 		}
 	}
 
-	nw, err := fh.File.fileProxy.WriteAt(req.Data, req.Offset)
+	offset := req.Offset
+	if lrwfp, ok := fh.File.fileProxy.(*LocalRWFileProxy); ok && req.FileFlags&fuse.OpenAppend != 0 && req.Flags&fuse.WriteCache == 0 {
+		// The kernel puts an append at the end it knows, which another client may have moved.
+		info, err := lrwfp.localFile.Stat()
+		if err != nil {
+			logger.Error("Failed to find the end of the staging file", fh.logInfo(logger.Fields{Operation: Write, Error: err}))
+			return err
+		}
+		offset = info.Size()
+	}
+	nw, err := fh.File.fileProxy.WriteAt(req.Data, offset)
 	resp.Size = nw
 	fh.totalBytesWritten += int64(nw)
 	if err != nil {
@@ -141,11 +151,17 @@ func (fh *FileHandle) Write(ctx context.Context, req *fuse.WriteRequest, resp *f
 		return err
 	}
 
+	if offset != req.Offset && fh.File.FileSystem.invalidateData != nil {
+		// The kernel has these bytes in its page at the end it knew. It holds that page until this
+		// request is answered, so the pages go after it.
+		go fh.File.FileSystem.invalidateData(fh.File)
+	}
+
 	// Mark file as dirty (protected by dataMutex we're holding)
 	fh.File.markDirty()
 	fh.owed = true
 
-	logger.Trace("Write data to staging file", fh.logInfo(logger.Fields{Operation: Write, Bytes: nw, ReqOffset: req.Offset}))
+	logger.Trace("Write data to staging file", fh.logInfo(logger.Fields{Operation: Write, Bytes: nw, ReqOffset: offset}))
 	return nil
 }
 
