@@ -8,6 +8,7 @@ package hopsfsmount
 // superuser: HOPSFS_TEST_DFSADMIN is the command that sets it, "hdfs dfsadmin" when unset.
 
 import (
+	"errors"
 	"io"
 	"os"
 	"os/exec"
@@ -61,7 +62,7 @@ func withQuota(t *testing.T, writeBehind bool, prepare func(e *quotaEnv), fn fun
 		e.mnt, e.fs = mnt, fileSystem
 		prepare(e)
 		e.fs.quota.mu.Lock()
-		e.fs.quota.askedAt, e.fs.quota.till, e.fs.quota.freedAt = time.Time{}, time.Time{}, time.Time{}
+		e.fs.quota.askedAt, e.fs.quota.till, e.fs.quota.freed, e.fs.quota.waited = time.Time{}, time.Time{}, nil, false
 		e.fs.quota.mu.Unlock()
 		fn(e)
 	})
@@ -203,7 +204,7 @@ func TestAWriteInsideTheLengthPassesWithNothingLeft(t *testing.T) {
 		require.NoError(t, err)
 		defer f.Close()
 		_, err = f.WriteAt([]byte("inside"), 10)
-		assert.NoError(t, err)
+		assert.NoError(t, err) // the write alone: HopsFS holds a block for the upload, and refuses that
 	})
 }
 
@@ -269,6 +270,143 @@ func TestAFileThatDoesNotFitIsRefusedAtTheWrite(t *testing.T) {
 	})
 }
 
+// A program writes a file anew, and the new version does not fit. The one on HopsFS stays whole, whether
+// the new one is longer or shorter than it. Once there is room, the next try lands.
+func TestARefusedRewriteLeavesTheFileOnHopsFS(t *testing.T) {
+	for name, old := range map[string]int{"larger than what is left": 2 * blockSize, "smaller": keepSize} {
+		t.Run(name, func(t *testing.T) {
+			prepare := func(e *quotaEnv) {
+				dfsadmin(t, "-setSpaceQuota", "1g", e.dir)
+				e.put("data", old)
+				used := e.recorded(int64(old))
+				dfsadmin(t, "-setSpaceQuota", strconv.FormatInt(used+blockSize+blockSize/2, 10), e.dir)
+			}
+			eachMode(t, prepare, func(t *testing.T, e *quotaEnv) {
+				rewrite := func() (int, error, error) {
+					f, err := os.OpenFile(e.local("data"), os.O_WRONLY|os.O_TRUNC, 0)
+					require.NoError(t, err)
+					part, written := []byte(strings.Repeat("n", 1<<20)), 0
+					for err == nil && written < 2*blockSize {
+						var n int
+						n, err = f.Write(part)
+						written += n
+					}
+					return written, err, f.Close()
+				}
+				written, refused, closed := rewrite()
+				assert.Equal(t, blockSize, written)
+				assert.ErrorIs(t, refused, syscall.EDQUOT)
+				assert.ErrorIs(t, closed, syscall.EDQUOT)
+				if e.fs.WB != nil {
+					unresolved, timedOut := e.fs.WB.Drain("", 30*time.Second)
+					require.False(t, timedOut)
+					require.Len(t, unresolved, 1)
+					assert.Contains(t, unresolved[0].Error, "disk quota exceeded")
+				}
+				r, err := e.ext.Open(e.remote("data"))
+				require.NoError(t, err)
+				defer r.Close()
+				assert.EqualValues(t, old, r.Stat().Size(), "on HopsFS")
+				start := make([]byte, 1024)
+				_, err = io.ReadFull(r, start)
+				require.NoError(t, err)
+				assert.Equal(t, strings.Repeat("q", 1024), string(start))
+
+				dfsadmin(t, "-setSpaceQuota", "4g", e.dir)
+				time.Sleep(quotaKept + time.Second)
+				statfs(t, e.mnt)
+				written, refused, closed = rewrite()
+				assert.NoError(t, refused)
+				require.NoError(t, closed)
+				if e.fs.WB != nil {
+					unresolved, _ := e.fs.WB.Drain("", 3*time.Minute)
+					require.Empty(t, unresolved)
+				}
+				fi, err := e.ext.Stat(e.remote("data"))
+				require.NoError(t, err)
+				assert.EqualValues(t, written, fi.Size())
+			})
+		})
+	}
+}
+
+// A program replaces a small file again and again. That frees next to nothing, so a file that does not
+// fit is refused at its write, and an upload that HopsFS refuses comes to its end.
+func TestSmallFilesThatAreReplacedMakeNoRoom(t *testing.T) {
+	eachMode(t, func(e *quotaEnv) { dfsadmin(e.t, "-setSpaceQuota", "1g", e.dir) }, func(t *testing.T, e *quotaEnv) {
+		statfs(t, e.mnt)
+		stop, stopped := make(chan struct{}), make(chan struct{})
+		go func() {
+			defer close(stopped)
+			for {
+				select {
+				case <-stop:
+					return
+				case <-time.After(300 * time.Millisecond):
+					os.WriteFile(e.local("metrics.tmp"), []byte("{}"), 0644)
+					os.Rename(e.local("metrics.tmp"), e.local("metrics.json"))
+				}
+			}
+		}()
+		defer func() { close(stop); <-stopped }()
+		time.Sleep(time.Second)
+
+		dfsadmin(t, "-setSpaceQuota", "10m", e.dir) // the kept answer has room for the write
+		f, err := os.Create(e.local("late"))
+		require.NoError(t, err)
+		_, err = f.WriteString(strings.Repeat("x", keepSize))
+		require.NoError(t, err)
+		start := time.Now()
+		assert.ErrorIs(t, f.Sync(), syscall.EDQUOT)
+		assert.Less(t, time.Since(start), 30*time.Second, "the refused upload")
+		f.Close()
+
+		require.Eventually(t, func() bool { // once the mount has asked again
+			f, err := os.Create(e.local("large"))
+			if err != nil {
+				return false
+			}
+			defer f.Close()
+			_, err = f.WriteString(strings.Repeat("x", keepSize))
+			return err != nil && errors.Is(err, syscall.EDQUOT)
+		}, quotaKeptFar+10*time.Second, 2*time.Second)
+	})
+}
+
+// HopsFS refuses an upload at its second block. The first one does not stay, where the quota counts it
+// and no listing shows it.
+func TestARefusedUploadLeavesNoHiddenFile(t *testing.T) {
+	eachMode(t, func(e *quotaEnv) { dfsadmin(e.t, "-setSpaceQuota", "1g", e.dir) }, func(t *testing.T, e *quotaEnv) {
+		statfs(t, e.mnt)
+		dfsadmin(t, "-setSpaceQuota", strconv.Itoa(blockSize+blockSize/2), e.dir)
+		f, err := os.Create(e.local("f"))
+		require.NoError(t, err)
+		part := make([]byte, 1<<20)
+		for range 4 * blockSize >> 20 { // HopsFS counts a block a moment after it is written
+			_, err = f.Write(part)
+			require.NoError(t, err)
+		}
+		assert.ErrorIs(t, f.Sync(), syscall.EDQUOT)
+		f.Close()
+		infos, err := e.ext.ReadDir(e.dir)
+		require.NoError(t, err)
+		for _, fi := range infos {
+			assert.False(t, strings.HasPrefix(fi.Name(), ".hopsfs-"), "%s, %d bytes", fi.Name(), fi.Size())
+		}
+	})
+}
+
+func TestAProjectWithoutAQuotaRefusesNothing(t *testing.T) {
+	eachMode(t, func(e *quotaEnv) {}, func(t *testing.T, e *quotaEnv) {
+		var st syscall.Statfs_t
+		require.NoError(t, syscall.Statfs(e.mnt, &st))
+		space, err := e.fs.getDFSConnector().StatFs()
+		require.NoError(t, err)
+		assert.InDelta(t, float64(space.capacity), float64(st.Blocks*uint64(st.Bsize)), 1024)
+		require.NoError(t, os.WriteFile(e.local("f"), []byte(strings.Repeat("x", keepSize)), 0644))
+	})
+}
+
 // awayQuota answers a question for the quota once it may.
 type awayQuota struct {
 	HdfsAccessor
@@ -281,8 +419,20 @@ func (a awayQuota) Quota(p string) (DirQuota, error) {
 }
 
 func TestAWriteDoesNotWaitForTheQuota(t *testing.T) {
+	for _, first := range []bool{false, true} { // the mount's first question, or a later one
+		t.Run("first="+strconv.FormatBool(first), func(t *testing.T) { writeWhileTheQuotaIsAway(t, first) })
+	}
+}
+
+func writeWhileTheQuotaIsAway(t *testing.T, first bool) {
 	eachMode(t, func(e *quotaEnv) { dfsadmin(e.t, "-setSpaceQuota", "1g", e.dir) }, func(t *testing.T, e *quotaEnv) {
-		statfs(t, e.mnt)
+		if first {
+			e.fs.quota.mu.Lock()
+			e.fs.quota.askedAt, e.fs.quota.waited = time.Time{}, false
+			e.fs.quota.mu.Unlock()
+		} else {
+			statfs(t, e.mnt)
+		}
 		back := make(chan struct{})
 		defer close(back)
 		e.fs.hdfsAccessorsLock.Lock()

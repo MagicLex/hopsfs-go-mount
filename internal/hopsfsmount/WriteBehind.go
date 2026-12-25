@@ -246,7 +246,7 @@ func (wb *WriteBehind) enqueue(file *FileINode, size int64) (uint64, error) {
 		return 0, err
 	}
 	if e.base != nil && size < int64(e.base.Size) {
-		wb.fs.quota.freed(wb.fs.Clock.Now()) // once it lands, and again then
+		wb.fs.quota.free(wb.fs.Clock.Now(), int64(e.base.Size)-size, 0) // once it lands, and again then
 	}
 	if e.counted || wb.hasRoom(size) {
 		gen := wb.queueGen(e, size)
@@ -468,14 +468,14 @@ func (wb *WriteBehind) publishGen(e *wbEntry, p string, base *Attrs, gen uint64,
 	if err == nil && conflictPath == "" {
 		// The copy may be a newer one than before the upload (join). All of it is on HopsFS now.
 		if stagedMtime, err = file.stagedMtime(); err == nil {
-			file.onHopsFS, file.edited = int64(tuple.Size), false
+			file.onHopsFS, file.edited, file.cut = int64(tuple.Size), false, false
 		}
 	}
 
 	wb.mu.Lock()
 	switch {
 	case err != nil:
-		e.state, e.err, e.reported = wbFailed, err, inline
+		e.state, e.err, e.reported = wbFailed, err, inline || err == errCut // the write and the close have said that
 		logger.Error("Write-behind upload failed: the file stays staged", logger.Fields{Operation: Flush, Path: e.path, Error: err})
 	case conflictPath != "":
 		e.state, e.err, e.reported, e.conflictPath = wbConflict, fmt.Errorf("conflict: HopsFS has another version, ours is in %s", conflictPath), inline, conflictPath
@@ -503,7 +503,7 @@ func (wb *WriteBehind) publishGen(e *wbEntry, p string, base *Attrs, gen uint64,
 
 	if landed {
 		if base != nil {
-			wb.fs.quota.freed(wb.fs.Clock.Now()) // what the old file held
+			wb.fs.quota.free(wb.fs.Clock.Now(), int64(base.Size), 0) // what the old file held
 		}
 		file.lockFileHandles()
 		file.loadedBase = &tuple
@@ -543,7 +543,10 @@ var errTempGone = errors.New("the hidden upload file is gone")
 // base, or the conflict file our bytes went to, or the error. A rename of the file or a folder above it
 // may run meanwhile: then the content goes to the path the file has now.
 func (wb *WriteBehind) publish(e *wbEntry, p string, base *Attrs, gen uint64) (Attrs, string, error) {
-	joins := 0
+	if e.file.refused {
+		return Attrs{}, "", errCut
+	}
+	joins, refusedAt := 0, time.Time{}
 	for write := 1; ; write++ {
 		var err error
 		if base, err = wb.settleDoubt(e, p, base); err != nil {
@@ -556,10 +559,15 @@ func (wb *WriteBehind) publish(e *wbEntry, p string, base *Attrs, gen uint64) (A
 			base = e.file.loadedBase
 			continue
 		}
-		if errors.Is(err, syscall.EDQUOT) && wb.fs.quota.freedLately(wb.fs.Clock.Now()) {
-			time.Sleep(time.Second) // the room may be there, and not counted yet
-			write--
-			continue
+		if now := wb.fs.Clock.Now(); errors.Is(err, syscall.EDQUOT) && wb.fs.quota.freedLately(now) {
+			if refusedAt.IsZero() {
+				refusedAt = now
+			}
+			if now.Sub(refusedAt) < quotaCounted {
+				time.Sleep(time.Second) // the room may be there, and not counted yet
+				write--
+				continue
+			}
 		}
 		if !errors.Is(err, errTempGone) || write == wbTempWrites {
 			return tuple, conflict, err
@@ -637,6 +645,11 @@ func (wb *WriteBehind) publishOnce(e *wbEntry, p string, base *Attrs, gen uint64
 			return Attrs{}, "", errTempGone
 		}
 		if err == errTempGone || IsSuccessOrNonRetriableError(err) || !op.ShouldRetry("write-behind upload of %s: %s", p, err) {
+			if errors.Is(err, syscall.EDQUOT) { // its first blocks would stay, where no listing shows them
+				if rmErr := wb.fs.getDFSConnector().Remove(temp); rmErr != nil && rmErr != syscall.ENOENT {
+					logger.Warn("The hidden file of a refused upload stays", logger.Fields{Operation: Flush, Path: temp, Error: rmErr})
+				}
+			}
 			return Attrs{}, "", err
 		}
 	}
@@ -724,10 +737,14 @@ func (wb *WriteBehind) renameTemp(temp, to string, tuple Attrs, options hdfs.Ren
 	if maybeRan(err) || statErr != nil && statErr != syscall.ENOENT {
 		return true, err
 	}
-	if _, tempErr := wb.fs.getDFSConnector().Stat(temp); tempErr == syscall.ENOENT {
+	switch _, tempErr := wb.fs.getDFSConnector().Stat(temp); tempErr {
+	case nil:
+		return false, err
+	case syscall.ENOENT:
 		return statErr == nil, errTempGone // with another version at to, ours may have been there before it
+	default:
+		return true, err
 	}
-	return false, err
 }
 
 func (wb *WriteBehind) toConflict(e *wbEntry, p, temp string, tuple Attrs, gen uint64) (Attrs, string, error) {

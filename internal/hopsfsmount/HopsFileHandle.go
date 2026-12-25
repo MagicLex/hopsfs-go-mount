@@ -70,6 +70,7 @@ func (fh *FileHandle) Truncate(size int64) error {
 	}
 
 	fh.totalBytesWritten += sizeChanged
+	fh.File.cutTo(size)
 
 	// Mark file as dirty (protected by dataMutex we're holding)
 	fh.File.markDirty()
@@ -136,9 +137,7 @@ func (fh *FileHandle) Write(ctx context.Context, req *fuse.WriteRequest, resp *f
 	}
 
 	offset := req.Offset
-	if !adds {
-		fh.File.edited = true
-	} else if lrwfp, ok := fh.File.fileProxy.(*LocalRWFileProxy); ok {
+	if lrwfp, ok := fh.File.fileProxy.(*LocalRWFileProxy); ok && adds {
 		// The kernel puts an append at the end it knows, which another client may have moved.
 		info, err := lrwfp.localFile.Stat()
 		if err != nil {
@@ -150,6 +149,7 @@ func (fh *FileHandle) Write(ctx context.Context, req *fuse.WriteRequest, resp *f
 	if err := fh.checkQuotaForWrite(offset, len(req.Data)); err != nil {
 		return err
 	}
+	fh.File.edited = fh.File.edited || !adds
 	nw, err := fh.File.fileProxy.WriteAt(req.Data, offset)
 	resp.Size = nw
 	fh.totalBytesWritten += int64(nw)

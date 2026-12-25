@@ -5,6 +5,7 @@ package hopsfsmount
 
 import (
 	"errors"
+	"fmt"
 	"path"
 	"strings"
 	"sync"
@@ -28,6 +29,7 @@ const (
 	quotaKeptFar  = time.Minute     // more than a tenth of the space and of the names is free
 	quotaKeptNone = time.Hour       // without a quota HopsFS walks the whole tree to answer
 	quotaFresh    = time.Second     // an answer to refuse a call by is at most this old
+	quotaFirst    = 2 * time.Second // the first call of a mount waits so long for its answer
 	quotaCounted  = 5 * time.Second // HopsFS takes what a delete frees off the used space up to 3 s later
 )
 
@@ -77,14 +79,21 @@ type quotaCache struct {
 	mu            sync.Mutex
 	answer        DirQuota
 	askedAt, till time.Time
-	freedAt       time.Time // this mount deleted or shortened a file last
-	refreshes     bool      // a question is on its way in the background; protected by mu
+	freed         []freedSpace  // by this mount in the last quotaCounted, oldest first
+	waited        bool          // a call has waited for the first answer
+	renewed       chan struct{} // closed when the question that is on its way in the background has its answer; nil: none is
 }
 
-func (c *quotaCache) get() (answer DirQuota, askedAt, till, freedAt time.Time) {
+// freedSpace is what a delete, or a save over a file, took off the used space.
+type freedSpace struct {
+	at           time.Time
+	bytes, names int64
+}
+
+func (c *quotaCache) get() (answer DirQuota, askedAt, till time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.answer, c.askedAt, c.till, c.freedAt
+	return c.answer, c.askedAt, c.till
 }
 
 // ask gets a new answer, unless somebody got one since. A question that failed counts as no quota for
@@ -92,7 +101,7 @@ func (c *quotaCache) get() (answer DirQuota, askedAt, till, freedAt time.Time) {
 func (c *quotaCache) ask(fs *FileSystem, folder string, since time.Time) DirQuota {
 	c.asking.Lock()
 	defer c.asking.Unlock()
-	if answer, askedAt, _, _ := c.get(); askedAt.After(since) {
+	if answer, askedAt, _ := c.get(); askedAt.After(since) {
 		return answer
 	}
 	answer, err := fs.getDFSConnector().Quota(folder)
@@ -108,17 +117,39 @@ func (c *quotaCache) ask(fs *FileSystem, folder string, since time.Time) DirQuot
 	return answer
 }
 
-// freed notes that this mount deleted or shortened a file.
-func (c *quotaCache) freed(now time.Time) {
+// free notes that this mount freed bytes and names.
+func (c *quotaCache) free(now time.Time, bytes, names int64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.freedAt = now
+	c.forgetCounted(now)
+	c.freed = append(c.freed, freedSpace{now, bytes, names})
+}
+
+// forgetCounted drops what HopsFS has counted by now. Caller holds c.mu.
+func (c *quotaCache) forgetCounted(now time.Time) {
+	for len(c.freed) > 0 && now.Sub(c.freed[0].at) >= quotaCounted {
+		c.freed = c.freed[1:]
+	}
 }
 
 // freedLately: HopsFS may not have counted yet what this mount freed.
 func (c *quotaCache) freedLately(now time.Time) bool {
-	_, _, _, freedAt := c.get()
-	return now.Sub(freedAt) < quotaCounted
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.forgetCounted(now)
+	return len(c.freed) > 0
+}
+
+// withFreed is the answer with what this mount freed since taken off: HopsFS may not have counted it.
+func (c *quotaCache) withFreed(answer DirQuota, now time.Time) DirQuota {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.forgetCounted(now)
+	for _, f := range c.freed {
+		answer.SpaceUsed -= f.bytes * max(answer.Replication, 1)
+		answer.Names -= f.names
+	}
+	return answer
 }
 
 // quotaFolder is the folder whose quota counts for this mount, "" for a mount of any other path.
@@ -136,7 +167,7 @@ func (fs *FileSystem) dirQuota() DirQuota {
 	if folder == "" {
 		return noQuota
 	}
-	answer, askedAt, till, _ := fs.quota.get()
+	answer, askedAt, till := fs.quota.get()
 	if fs.Clock.Now().Before(till) {
 		return answer
 	}
@@ -144,41 +175,64 @@ func (fs *FileSystem) dirQuota() DirQuota {
 }
 
 // quotaRefuses reports whether something at p does not fit, by the kept answer and then by a fresh one.
-// The kept answer is renewed in the background. Nothing is refused right after this mount freed space:
-// HopsFS decides at the upload, which waits for its count.
+// What this mount freed a moment ago counts as room: when HopsFS sees it otherwise at the upload, that
+// waits for its count. The kept answer is renewed in the background.
 func (fs *FileSystem) quotaRefuses(p string, noRoom func(DirQuota) bool) bool {
 	folder := fs.quotaFolder()
 	if folder == "" || !inScope(p, folder) {
 		return false
 	}
 	c, now := &fs.quota, fs.Clock.Now()
-	answer, askedAt, till, _ := c.get()
-	switch {
-	case askedAt.IsZero():
-		answer, askedAt = c.ask(fs, folder, askedAt), now
-	case !now.Before(till):
-		c.renew(fs, folder, askedAt)
+	answer, askedAt, till := c.get()
+	if !now.Before(till) {
+		renewed := c.renew(fs, folder, askedAt)
+		if askedAt.IsZero() {
+			if !c.waitFirst(renewed) {
+				return false // HopsFS is away, or slow: it decides at the upload
+			}
+			answer, askedAt, _ = c.get()
+		}
 	}
-	if !noRoom(answer) || c.freedLately(now) {
+	if !noRoom(c.withFreed(answer, now)) {
 		return false
 	}
-	return now.Sub(askedAt) < quotaFresh || noRoom(c.ask(fs, folder, askedAt))
+	return now.Sub(askedAt) < quotaFresh || noRoom(c.withFreed(c.ask(fs, folder, askedAt), now))
 }
 
-// renew asks in the background, one question at a time.
-func (c *quotaCache) renew(fs *FileSystem, folder string, since time.Time) {
+// waitFirst waits for the answer to the mount's first question, one call and for quotaFirst at most.
+func (c *quotaCache) waitFirst(renewed <-chan struct{}) bool {
+	c.mu.Lock()
+	wait := quotaFirst
+	if c.waited {
+		wait = 0
+	}
+	c.waited = true
+	c.mu.Unlock()
+	select {
+	case <-renewed:
+		return true
+	case <-time.After(wait):
+		return false
+	}
+}
+
+// renew asks in the background, one question at a time. The channel closes with the answer.
+func (c *quotaCache) renew(fs *FileSystem, folder string, since time.Time) <-chan struct{} {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.refreshes {
-		return
+	if c.renewed != nil {
+		return c.renewed
 	}
-	c.refreshes = true
+	renewed := make(chan struct{})
+	c.renewed = renewed
 	go func() {
 		c.ask(fs, folder, since)
 		c.mu.Lock()
 		defer c.mu.Unlock()
-		c.refreshes = false
+		c.renewed = nil
+		close(renewed)
 	}()
+	return renewed
 }
 
 // checkQuotaForCreate is EDQUOT for a create of a new name when nothing is left. A name that HopsFS
@@ -209,8 +263,32 @@ func (fh *FileHandle) checkQuotaForWrite(offset int64, n int) error {
 	if end <= info.Size() || !fh.File.FileSystem.quotaRefuses(fh.File.AbsolutePath(), func(q DirQuota) bool { return q.noRoomFor(end) }) {
 		return nil
 	}
+	// The program was writing the file anew. A cut version never replaces the whole one on HopsFS.
+	fh.File.refused = fh.File.cut
 	logger.Warn("Write refused: the file does not fit in what is left of the quota", fh.logInfo(logger.Fields{Operation: Write, ReqOffset: offset, Bytes: n}))
 	return syscall.EDQUOT
+}
+
+// cutTo notes that a program made the file size bytes long. Caller holds dataMutex.
+func (file *FileINode) cutTo(size int64) {
+	file.lockFileHandles()
+	defer file.unlockFileHandles()
+	file.cut = file.cut || file.loadedBase != nil && size < int64(file.loadedBase.Size)
+	file.refused = file.refused && size > 0 // it is written anew once more
+}
+
+// errCut is the answer to a save of a file that was refused while it was written anew.
+var errCut = fmt.Errorf("HopsFS keeps the file as it was, and its new version does not fit: %w", syscall.EDQUOT)
+
+// sizeOnHopsFS is how many bytes a delete of the file frees.
+func (file *FileINode) sizeOnHopsFS() int64 {
+	if file.fileHandleMutex.TryLock() { // an open holds it for the length of a download
+		defer file.fileHandleMutex.Unlock()
+		if file.loadedBase != nil {
+			return int64(file.loadedBase.Size)
+		}
+	}
+	return int64(file.attrs().Size)
 }
 
 // uploadErrno is what a call gets for an upload that failed with err: EDQUOT keeps its name, so a

@@ -59,6 +59,8 @@ type FileINode struct {
 	loadedBase       *Attrs        // HopsFS status the staged content was loaded from, or landed as; set while loading (no writer yet), then under dataMutex
 	onHopsFS         int64         // the local copy's bytes up to here are in a version on HopsFS, and those behind it were added here; set as loadedBase is
 	edited           bool          // the local copy has had another change than an append since it was a version on HopsFS; set as loadedBase is
+	cut              bool          // a program made the file shorter than HopsFS has it, to write it anew; protected by dataMutex
+	refused          bool          // and the quota refused one of those writes, so no save of it lands; protected by dataMutex
 	sharedUntil      time.Time     // until then an open beside another one shares its copy unasked (protected by fileHandleMutex)
 	trackedNode
 
@@ -123,7 +125,6 @@ func (file *FileINode) Attr(ctx context.Context, a *fuse.Attr) error {
 				// A file this mount knew has gone from the backend: the one
 				// ENOENT on a known file, so it is logged at the default level.
 				logger.Warn("Known file not found on backend", logger.Fields{Operation: GetattrFile, Path: file.AbsolutePath(), Error: err})
-				file.leaveFolder()
 				return syscall.ESTALE // see Open: a call by name looks the name up again
 			}
 			return err
@@ -362,6 +363,9 @@ func (file *FileINode) flushToDFS(operation string) error {
 		}
 		file.isDirty = false
 		_, err = wb.enqueue(file, size)
+		if err == nil && file.refused {
+			err = syscall.EDQUOT
+		}
 		return err
 	}
 	// Check dirty flag (already protected by dataMutex held by caller)
@@ -379,6 +383,10 @@ func (file *FileINode) flushToDFS(operation string) error {
 		}
 		logger.Info("Upload to DFS. Ignoring request as no data has changed", file.logInfo(logger.Fields{Operation: operation}))
 		return nil
+	}
+
+	if file.refused {
+		return syscall.EDQUOT // see errCut
 	}
 
 	logger.Debug("Uploading to DFS", file.logInfo(logger.Fields{Operation: operation}))
@@ -780,6 +788,7 @@ func (file *FileINode) truncateWithoutHandle(ctx context.Context, size int64) er
 	if _, err := file.fileProxy.Truncate(size); err != nil {
 		return err
 	}
+	file.cutTo(size)
 	file.markDirty()
 	if file.writerOwesFlush() {
 		return nil

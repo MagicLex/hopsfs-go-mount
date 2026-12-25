@@ -43,7 +43,7 @@ func (file *FileINode) setLocalCopy(stagingFile *os.File) error {
 		return err
 	}
 	file.fileProxy = &LocalRWFileProxy{localFile: stagingFile, file: file}
-	file.onHopsFS, file.edited = st.Size(), false
+	file.onHopsFS, file.edited, file.cut, file.refused = st.Size(), false, false, false
 	return nil
 }
 
