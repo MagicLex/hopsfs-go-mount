@@ -28,6 +28,7 @@ import (
 type uploadHooks struct {
 	HdfsAccessor
 	beforeRemove, beforeCreate, beforeComplete atomic.Pointer[func()]
+	beforeChmod                                atomic.Pointer[func()]
 	afterRemove                                atomic.Pointer[func()] // HopsFS has deleted the file, and the mount does not know it yet
 	creates                                    atomic.Int32
 }
@@ -45,6 +46,11 @@ func (u *uploadHooks) Remove(p string) error {
 		runOnce(&u.afterRemove)
 	}
 	return err
+}
+
+func (u *uploadHooks) Chmod(p string, mode os.FileMode) error {
+	runOnce(&u.beforeChmod)
+	return u.HdfsAccessor.Chmod(p, mode)
 }
 
 func (u *uploadHooks) CreateFileWithGroup(p string, mode os.FileMode, overwrite bool, group string) (HdfsWriter, error) {

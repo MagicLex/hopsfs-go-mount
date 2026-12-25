@@ -37,6 +37,7 @@ import (
 //   - fileMutex (2) → fileHandleMutex (1)
 //   - fileHandleMutex (1) → a directory's childrenMutex (leaveFolder, keepName)
 //   - dataMutex (3), or a directory's dirMutex → nameMutex → a directory's childrenMutex
+//   - fileMutex (2) → nameMutex, for a change of mode or owner
 //   - nameMutex → the moveMutex of the directories above the file, from the file up (holdPath)
 //   - any lock, a directory's included → attrMu (0)
 //   - Any lock alone
@@ -56,7 +57,7 @@ type FileINode struct {
 	fileHandleMutex  sync.Mutex    // mutex for activeHandles slice and fileProxy lifecycle
 	newToKernel      atomic.Bool   // an open took another client's file, and the kernel has not asked for its size since
 	dataMutex        sync.Mutex    // mutex for all I/O operations (read/write/truncate/flush) and isDirty flag
-	nameMutex        sync.Mutex    // held while this mount deletes the file, renames it or renames another one over it, and while an upload makes its hidden file or gives it the name
+	nameMutex        sync.Mutex    // held while this mount deletes the file, renames it or renames another one over it, while an upload makes its hidden file or gives it the name, and while a change of mode or owner goes to the name
 	isDirty          bool          // tracks if file has unflushed writes (protected by dataMutex)
 	changedHere      atomic.Bool   // the staging copy has had writes of this mount since it was last known to be a version on HopsFS
 	sharedUntil      time.Time     // until then an open beside another one shares its copy unasked (protected by fileHandleMutex)
@@ -150,6 +151,8 @@ func (file *FileINode) Attr(ctx context.Context, a *fuse.Attr) error {
 				// A file this mount knew has gone from the backend: the one
 				// ENOENT on a known file, so it is logged at the default level.
 				logger.Warn("Known file not found on backend", logger.Fields{Operation: GetattrFile, Path: file.AbsolutePath(), Error: err})
+				file.leaveFolder()
+				return syscall.ESTALE // see Open: a call by name looks the name up again
 			}
 			return err
 		}
@@ -181,6 +184,12 @@ func (file *FileINode) Open(ctx context.Context, req *fuse.OpenRequest, resp *fu
 		if handle != nil {
 			file.RemoveHandle(handle)
 		}
+		return nil, syscall.ESTALE
+	}
+	if err == syscall.ENOENT {
+		// Another client deleted it, and the kernel still has the name. ESTALE has it look the name up
+		// again, and make the file when the program asked for that.
+		file.leaveFolder()
 		return nil, syscall.ESTALE
 	}
 	if err != nil {
@@ -381,7 +390,7 @@ func (file *FileINode) flushToDFS(operation string) error {
 				time.Sleep(time.Second)
 				continue
 			}
-			logger.Error("The storage quota has no room for this save. The file on HopsFS counts until the new one is whole, so that it is not lost", file.logInfo(logger.Fields{Operation: operation}))
+			logger.Error("The quota has no room for this save, in bytes or in files. The file on HopsFS counts until the new one is whole, so that it is not lost", file.logInfo(logger.Fields{Operation: operation}))
 		}
 		if err == io.EOF || IsSuccessOrNonRetriableError(err) || !op.ShouldRetry("Flush() %s", err) {
 			if err == nil {
@@ -494,6 +503,10 @@ func (file *FileINode) flushAttempt(operation string) (err error) {
 	written := uint64(0)
 	b := make([]byte, 65536) // Allocate buffer once and reuse
 	for {
+		if hidden != nil && file.unlinked.Load() {
+			w.Close()
+			return syscall.ENOENT // deleted here since: nobody gets these bytes
+		}
 		nr, err := lrwfp.Read(b)
 		if err != nil && err != io.EOF {
 			logger.Error("Failed to read from staging file", file.logInfo(logger.Fields{Operation: operation, Error: err}))
@@ -655,10 +668,13 @@ func (file *FileINode) Setattr(ctx context.Context, req *fuse.SetattrRequest, re
 	return file.setTimes(req, resp)
 }
 
-// Lock order: fileMutex (2) alone
+// A save that runs has its hidden file with the mode and owner of before: takeName looks at them again.
+// Lock order: fileMutex (2) → nameMutex
 func (file *FileINode) setModeAndOwner(req *fuse.SetattrRequest, resp *fuse.SetattrResponse) error {
 	file.lockFile()
 	defer file.unlockFile()
+	file.nameMutex.Lock()
+	defer file.nameMutex.Unlock()
 
 	path := file.AbsolutePath()
 

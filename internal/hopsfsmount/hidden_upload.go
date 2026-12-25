@@ -32,7 +32,10 @@ import (
 // of HopsFS against this machine's clock.
 const hiddenUploadAge = 15 * time.Minute
 
-const hiddenUploadChecks = 16 // files of one listing that are asked for
+const (
+	hiddenUploadChecks = 16          // files of one listing that are asked for
+	hiddenUploadPause  = time.Minute // between two listings of a folder that ask
+)
 
 // The names are those of a sandbox's uploads (sandbox/hopsfs-mount.py of Hopsable): 16 digits of the hash
 // of the file's name, 8 more, and the mount's own tag, a UUID or 12 digits.
@@ -58,6 +61,7 @@ func hiddenPrefix(name string) string {
 type hiddenUpload struct {
 	folder Pather // as the mount knows it: a rename of the folder here takes the file along
 	name   string
+	made   Attrs // with their mode, owner and group
 }
 
 func (h *hiddenUpload) path() string { return path.Join(h.folder.AbsolutePath(), h.name) }
@@ -77,7 +81,8 @@ func (file *FileINode) createHidden() (*hiddenUpload, HdfsWriter, error) {
 		file.saveNumber = savedNodes.Add(1)
 	}
 	name, folder := file.nameAndParent()
-	h, cached := &hiddenUpload{folder: folder, name: fmt.Sprintf("%s%08x-%s", hiddenPrefix(name), file.saveNumber, mountTag())}, file.attrs()
+	cached := file.attrs()
+	h := &hiddenUpload{folder: folder, made: cached, name: fmt.Sprintf("%s%08x-%s", hiddenPrefix(name), file.saveNumber, mountTag())}
 	create := func() (HdfsWriter, error) {
 		return file.FileSystem.getDFSConnector().CreateFileWithGroup(h.path(), cached.Mode, true, cached.DFSGroupName)
 	}
@@ -98,12 +103,15 @@ func (file *FileINode) takeName(h *hiddenUpload, w HdfsWriter) error {
 	}
 	defer file.holdPath()()
 	connector := file.FileSystem.getDFSConnector
-	if _, folder := file.nameAndParent(); folder != h.folder {
-		// The file went to another folder, so nothing holds the first one, and its path may be another's.
-		if a, err := connector().Stat(h.path()); err != nil {
+	now := file.attrs() // changed since, on the name's old file
+	if now.Mode != h.made.Mode {
+		if err := connector().Chmod(h.path(), now.Mode); err != nil {
 			return uploadGone(err)
-		} else if a.FileID != w.FileID() {
-			return uploadGone(syscall.ENOENT)
+		}
+	}
+	if now.DFSUserName != h.made.DFSUserName || now.DFSGroupName != h.made.DFSGroupName {
+		if err := connector().Chown(h.path(), now.DFSUserName, now.DFSGroupName); err != nil {
+			return uploadGone(err)
 		}
 	}
 	name := file.AbsolutePath()
@@ -139,14 +147,14 @@ func (file *FileINode) removeHidden(h *hiddenUpload, cause error) {
 
 // removeLeft deletes the hidden files among entries of the folder dir that mounts left: they are closed
 // and older than hiddenUploadAge. One of a killed mount is open until HopsFS ends its lease, an hour
-// later at most. It returns how many are gone.
-func (filesystem *FileSystem) removeLeft(dir string, entries []Attrs) (gone int) {
+// later at most. It asks for so many of them, and returns how many are gone.
+func (filesystem *FileSystem) removeLeft(dir string, entries []Attrs, atMost int) (gone int) {
 	connector, checks := filesystem.getDFSConnector, 0
 	for _, a := range entries {
 		if !isHiddenUpload(a) || filesystem.Clock.Now().Sub(a.Mtime) < hiddenUploadAge {
 			continue
 		}
-		if checks++; checks > hiddenUploadChecks {
+		if checks++; checks > atMost {
 			break
 		}
 		open, err := connector().UnderConstruction(path.Join(dir, a.Name))
@@ -210,7 +218,8 @@ func (dir *DirINode) hasVisibleChild() bool {
 }
 
 // emptyOfHidden deletes what mounts left in the folder dir when it holds nothing else, and tells whether
-// it is empty now.
+// it is empty now. This mount's own go at any age: their files were deleted, and their saves end, or have
+// moved to another folder, and their saves start again.
 func (filesystem *FileSystem) emptyOfHidden(dir string) bool {
 	entries, err := filesystem.getDFSConnector().ReadDir(dir)
 	if err != nil {
@@ -221,7 +230,16 @@ func (filesystem *FileSystem) emptyOfHidden(dir string) bool {
 			return false
 		}
 	}
-	return filesystem.removeLeft(dir, entries) == len(entries)
+	all := len(entries)
+	gone, others := 0, entries[:0]
+	for _, a := range entries {
+		if !strings.HasSuffix(a.Name, "-"+mountTag()) {
+			others = append(others, a)
+		} else if filesystem.removeHiddenFile(dir, a) {
+			gone++
+		}
+	}
+	return gone+filesystem.removeLeft(dir, others, len(others)) == all
 }
 
 // makeRoom deletes hidden files beside a file whose save the quota refused, and tells whether there were
@@ -245,5 +263,5 @@ func (file *FileINode) makeRoom() bool {
 		}
 		others = append(others, a)
 	}
-	return gone+file.FileSystem.removeLeft(dir, others) > 0
+	return gone+file.FileSystem.removeLeft(dir, others, hiddenUploadChecks) > 0
 }

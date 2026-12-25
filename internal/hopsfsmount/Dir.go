@@ -10,6 +10,7 @@ import (
 	"path"
 	"sync/atomic"
 	"syscall"
+	"time"
 
 	"bazil.org/fuse"
 	"bazil.org/fuse/fs"
@@ -25,6 +26,7 @@ type DirINode struct {
 	// again, however long its cached attributes were to last. Atomic, since a
 	// rename into this directory holds the source directory's lock only.
 	entriesChanged atomic.Bool
+	cleanedAt      time.Time // when a listing last deleted hidden files here; protected by dirMutex
 }
 
 // Verify that *DirINode implements necesary FUSE interfaces
@@ -180,8 +182,9 @@ func (dir *DirINode) ReadDirAll(ctx context.Context) ([]fuse.Dirent, error) {
 		}
 	}
 
-	if old {
-		go dir.FileSystem.removeLeft(absolutePath, allAttrs)
+	if now := dir.FileSystem.Clock.Now(); old && now.Sub(dir.cleanedAt) >= hiddenUploadPause {
+		dir.cleanedAt = now
+		go dir.FileSystem.removeLeft(absolutePath, allAttrs, hiddenUploadChecks)
 	}
 
 	if dir.isRoot() && dir.FileSystem.HasVirtualDirectory() {

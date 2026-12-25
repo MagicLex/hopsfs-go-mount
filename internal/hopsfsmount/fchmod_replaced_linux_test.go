@@ -8,12 +8,14 @@ package hopsfsmount
 
 import (
 	"os"
+	"path"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
-	"github.com/colinmarc/hdfs/v2"
+	"bazil.org/fuse"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -82,31 +84,91 @@ func TestAnFchmodOfTheProgramsOwnFileLands(t *testing.T) {
 	})
 }
 
-// A program has the file open twice. While the upload of the one descriptor's close runs, the name has a
-// new id already, and the change through the other one is still for the program's own file.
+// A program has the file open twice, and one descriptor's close saves it. At the end of that save the name
+// has a new id, and the mount does not know it yet. A change of mode through the other descriptor is for
+// the program's own file then too.
 func TestAnFchmodDuringTheFilesOwnUploadLands(t *testing.T) {
-	withoutStagingCopies(t, true, func(t *testing.T, e *openEnv) {
-		content := strings.Repeat("o", 24<<20)
-		e.writeRemote("f", content)
-		before := e.fileID("f")
-		f, err := os.OpenFile(e.local("f"), os.O_RDWR, 0)
-		require.NoError(t, err)
-		defer f.Close()
-		second, err := os.OpenFile(e.local("f"), os.O_RDWR, 0)
-		require.NoError(t, err)
-		_, err = second.WriteAt([]byte("new"), 0)
-		require.NoError(t, err)
-		closed := make(chan error, 1)
-		go func() { closed <- second.Close() }()
-		require.Eventually(t, func() bool {
-			fi, err := e.ext.Stat(e.remote("f"))
-			return err == nil && fi.(*hdfs.FileInfo).FileId() != before
-		}, 20*time.Second, 5*time.Millisecond)
-		assert.NoError(t, f.Chmod(0600))
-		require.NoError(t, <-closed)
-		fi, err := e.ext.Stat(e.remote("f"))
-		require.NoError(t, err)
-		assert.Equal(t, os.FileMode(0600), fi.Mode().Perm())
-		assert.True(t, "new"+content[3:] == e.readRemote("f"))
-	})
+	for _, call := range []string{"close", "rename"} {
+		t.Run("before the end of the "+call, func(t *testing.T) {
+			withCutSaves(t, func(t *testing.T, e *openEnv, saves *cutSaves, begin change, size int) {
+				old := strings.Repeat("o", size)
+				e.writeRemote("f", old)
+				f, err := os.OpenFile(e.local("f"), os.O_RDWR, 0)
+				require.NoError(t, err)
+				defer f.Close()
+				second, whole := begin(t, e.local("f"), old)
+				changed := make(chan error, 1)
+				var calls atomic.Int32
+				change := func(at string) error {
+					if at == call && calls.Add(1) == 1 {
+						go func() { changed <- f.Chmod(0600) }()
+						time.Sleep(time.Second)
+					}
+					return nil
+				}
+				saves.cut.Store(&change)
+				require.NoError(t, second.Close())
+				assert.NoError(t, <-changed)
+				fi, err := e.ext.Stat(e.remote("f"))
+				require.NoError(t, err)
+				assert.Equal(t, os.FileMode(0600), fi.Mode().Perm())
+				assertBytes(t, whole, e.readRemote("f"), "after the save")
+			})
+		})
+	}
+}
+
+// A change of mode has asked whose file the name is, and a save of the file begins before HopsFS gets the
+// change. The saved file has the new mode, whichever is first.
+func TestAnFchmodAtTheStartOfASaveStays(t *testing.T) {
+	for _, first := range []string{"chmod", "hidden file"} {
+		t.Run(first+" first", func(t *testing.T) {
+			withNodes(t, true, func(e *nodeEnv, size int) {
+				hooks := e.uploadHooks()
+				e.put("key", strings.Repeat("o", size))
+				file := e.lookup("key")
+				h, err := e.open(file, fuse.OpenReadWrite)
+				require.NoError(e.t, err)
+				require.NoError(e.t, e.write(h, "NEW"))
+				saved, changed := make(chan error, 1), make(chan error, 1)
+				save := func() { // returns once the hidden file is there, or waits for the change
+					creates := hooks.creates.Load()
+					go func() { saved <- h.Flush(ctx, &fuse.FlushRequest{}) }()
+					for end := time.Now().Add(2 * time.Second); hooks.creates.Load() == creates && time.Now().Before(end); {
+						time.Sleep(5 * time.Millisecond)
+					}
+				}
+				change := func() {
+					changed <- file.Setattr(ctx, &fuse.SetattrRequest{Valid: fuse.SetattrMode, Mode: 0600}, &fuse.SetattrResponse{})
+				}
+				if first == "chmod" {
+					hooks.beforeChmod.Store(&save)
+					change()
+				} else {
+					file.lockFile() // the change waits here, behind its question
+					asked := e.acc.stats.Load()
+					go change()
+					require.Eventually(e.t, func() bool { return e.acc.stats.Load() > asked }, 10*time.Second, time.Millisecond)
+					file.lockData() // the question has its answer
+					file.unlockData()
+					end := func() { // the change reaches the name's old file while the save runs
+						file.unlockFile()
+						assert.Eventually(e.t, func() bool {
+							fi, err := e.ext.Stat(path.Join(e.dir, "key"))
+							return err == nil && fi.Mode().Perm() == 0600
+						}, 10*time.Second, 5*time.Millisecond)
+					}
+					hooks.beforeComplete.Store(&end)
+					save()
+				}
+				require.NoError(e.t, <-changed)
+				require.NoError(e.t, <-saved)
+				fi, err := e.ext.Stat(path.Join(e.dir, "key"))
+				require.NoError(e.t, err)
+				assert.Equal(e.t, os.FileMode(0600), fi.Mode().Perm())
+				same(e.t, "NEW"+strings.Repeat("o", size-3), e.onHopsFS("key"), "key on HopsFS")
+				require.NoError(e.t, h.Release(ctx, &fuse.ReleaseRequest{}))
+			})
+		})
+	}
 }

@@ -380,6 +380,93 @@ func TestTwoFilesOfOneNameAreSavedAtOnce(t *testing.T) {
 	})
 }
 
+// rm -r of a folder meets a save in it that takes longer than the delete waits. The folder goes, and the
+// save ends.
+func TestAFolderIsDeletedDuringASaveInIt(t *testing.T) {
+	withCutSaves(t, func(t *testing.T, e *openEnv, saves *cutSaves, begin change, size int) {
+		old := strings.Repeat("o", size)
+		require.NoError(t, e.ext.Mkdir(e.remote("run"), 0755))
+		e.writeRemote("run/checkpoint", old)
+		f, _ := begin(t, e.local("run/checkpoint"), old)
+		deleted := make(chan bool)
+		var calls atomic.Int32
+		remove := func(at string) error {
+			if at == "write" && calls.Add(1) == 1 {
+				out, err := exec.Command("rm", "-r", e.local("run")).CombinedOutput()
+				assert.NoError(t, err, "%s", out)
+				close(deleted)
+			}
+			return nil
+		}
+		saves.cut.Store(&remove)
+		assert.NoError(t, f.Close())
+		<-deleted
+		assert.EqualValues(t, 1, calls.Load(), "writes of the upload")
+		assert.Empty(t, e.onHopsFS())
+	})
+}
+
+// A file is deleted while its save runs. The upload ends there, and leaves nothing.
+func TestAFileDeletedDuringItsSaveEndsTheUpload(t *testing.T) {
+	withCutSaves(t, func(t *testing.T, e *openEnv, saves *cutSaves, begin change, size int) {
+		old := strings.Repeat("o", 10*size) // several writes
+		e.writeRemote("f", old)
+		f, _ := begin(t, e.local("f"), old)
+		var calls atomic.Int32
+		remove := func(at string) error {
+			if at == "write" && calls.Add(1) == 1 {
+				assert.NoError(t, os.Remove(e.local("f")))
+			}
+			return nil
+		}
+		saves.cut.Store(&remove)
+		assert.NoError(t, f.Close())
+		assert.EqualValues(t, 1, calls.Load(), "writes of the upload")
+		assert.Empty(t, e.onHopsFS())
+	})
+}
+
+// A program's file goes to another folder while its save runs. It lands there.
+func TestAFileMovedToAnotherFolderDuringItsSaveLands(t *testing.T) {
+	for _, call := range []string{"write", "closed"} {
+		for _, folder := range []string{"", ", whose old folder is renamed", ", whose old folder is another now"} {
+			t.Run("before the end of the "+call+folder, func(t *testing.T) {
+				withCutSaves(t, func(t *testing.T, e *openEnv, saves *cutSaves, begin change, size int) {
+					old := strings.Repeat("o", size)
+					for _, dir := range []string{"a", "b"} {
+						require.NoError(t, e.ext.Mkdir(e.remote(dir), 0755))
+					}
+					e.writeRemote("a/f", old)
+					f, whole := begin(t, e.local("a/f"), old)
+					var calls atomic.Int32
+					move := func(at string) error {
+						if at != call || calls.Add(1) > 1 {
+							return nil
+						}
+						assert.NoError(t, os.Rename(e.local("a/f"), e.local("b/f")))
+						if folder != "" {
+							assert.NoError(t, os.Rename(e.local("a"), e.local("c")))
+						}
+						if folder == ", whose old folder is another now" {
+							assert.NoError(t, os.Mkdir(e.local("a"), 0755))
+						}
+						return nil
+					}
+					saves.cut.Store(&move)
+					require.NoError(t, f.Close())
+					assertBytes(t, whole, e.readRemote("b/f"), "in the new folder")
+					for _, dir := range []string{"a", "c"} {
+						infos, err := e.ext.ReadDir(e.remote(dir))
+						if err == nil {
+							assert.Empty(t, infos, dir)
+						}
+					}
+				})
+			})
+		}
+	}
+}
+
 func names(t *testing.T, dir string) (names []string) {
 	entries, err := os.ReadDir(dir)
 	require.NoError(t, err)
