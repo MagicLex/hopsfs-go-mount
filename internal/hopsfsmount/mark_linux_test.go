@@ -628,22 +628,25 @@ func TestAFolderRenamedBesideAMarkKeepsNoHiddenFile(t *testing.T) {
 // mount has moved the hidden file away, has the next mark, and is about to rename. The new mount must not take the first
 // mark for its own: it waits for that save, and one of the two lands.
 func TestAMountThatStartsAgainHasNoMarkYet(t *testing.T) {
+	setForTest(t, &markWait, time.Second)
 	withOwnTag(t, func(e *wbEnv) {
 		e.writeRemote("log", "old\n")
 		s, id := e.steps("log"), e.id("log")
-		again := path.Join(startMountProcess(t, buildMountBinary(t), e.dir, nil, "-writeBehind", "-writeBehindTempTag="+ownTag).dir, "log")
-		s.then("rename", func(h string) error { // this mount stands for the killed one, and stops here
-			assert.NoError(t, e.ext.Rename(h, tombOf(h)))
-			theirs := hiddenBeside(s.name, "the save of another mount")
-			e.writeRemote(path.Base(theirs), "old\ntheirs\n")
-			e.setMark("log", 1, id, theirs)
-			assert.NoError(t, addRow(again, "ours\n"))
-			assert.Error(t, e.ext.Rename(theirs, s.name), "both saves replaced one version")
-			assert.Equal(t, "old\nours\n", e.readRemote("log"))
-			return nil
+		// The new one is made as this one is, so its first save has the number that the first save here has.
+		withMountFS(t, "/", false, func(again string, _ HdfsAccessor, _ *FileSystem) {
+			s.then("rename", func(h string) error { // this mount stands for the killed one, and stops here
+				assert.NoError(t, e.ext.Rename(h, tombOf(h)))
+				theirs := hiddenBeside(s.name, "the save of another mount")
+				e.writeRemote(path.Base(theirs), "old\ntheirs\n")
+				e.setMark("log", 1, id, theirs)
+				assert.NoError(t, addRow(path.Join(again, s.name), "ours\n"))
+				assert.Error(t, e.ext.Rename(theirs, s.name), "both saves replaced one version")
+				assert.Equal(t, "old\nours\n", e.readRemote("log"))
+				return nil
+			})
+			require.NoError(t, addRow(e.local("log"), "first\n"))
+			assert.Equal(t, []string{"old", "ours", "first"}, e.rows("log"))
 		})
-		require.NoError(t, addRow(e.local("log"), "first\n"))
-		assert.Equal(t, []string{"old", "ours", "first"}, e.rows("log"))
 	})
 }
 
