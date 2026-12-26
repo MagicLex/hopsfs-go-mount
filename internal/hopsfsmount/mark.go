@@ -257,28 +257,11 @@ func (wb *WriteBehind) waitForHolder(e *wbEntry, p string, base Attrs, hidden st
 		time.Sleep(pause)
 		waited += pause
 	}
-	if err := connector().Rename2(hidden, tombOf(hidden), hdfs.RENAME_OPTION_NONE); err != nil && err != syscall.ENOENT &&
-		(err != syscall.EPERM || wb.ownerMayReplace(p, hidden)) {
+	if err := connector().Rename2(hidden, tombOf(hidden), hdfs.RENAME_OPTION_NONE); err != nil && err != syscall.ENOENT {
 		return err
 	}
 	logger.Warn("Took over from another mount's save of this file that did not end", logger.Fields{Operation: Flush, Path: p, From: hidden})
 	return nil
-}
-
-// ownerMayReplace: in a sticky folder a hidden file of another user stays where it is. It holds nobody up when its owner
-// owns neither the folder nor the saved file, since HopsFS lets such a user replace neither.
-func (wb *WriteBehind) ownerMayReplace(p, hidden string) bool {
-	connector := wb.fs.getDFSConnector
-	h, err := connector().Stat(hidden)
-	if err != nil {
-		return true
-	}
-	for _, other := range []string{path.Dir(p), p} {
-		if a, err := connector().Stat(other); err != nil || a.DFSUserName == h.DFSUserName {
-			return true
-		}
-	}
-	return false
 }
 
 // removeTemp deletes the hidden file of an upload that did not land, or its tomb when another mount took it over.

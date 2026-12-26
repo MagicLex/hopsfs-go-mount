@@ -619,8 +619,8 @@ func TestAnFsyncFindsItsUploadAfterARename(t *testing.T) {
 	})
 }
 
-// HopsFS refuses to move the hidden file of a save that hangs, as in a sticky folder. A user who owns neither the folder
-// nor the log cannot replace it either, so the save goes on. The owner of one of them can, so it fails as before.
+// HopsFS refuses to move the hidden file of a save that hangs, as in a sticky folder. Whoever owns that file can still
+// rename it over the log, since HopsFS asks for the sticky bit at the source alone. So the save fails for each owner.
 func TestAHolderThatMayNotBeMoved(t *testing.T) {
 	setForTest(t, &markWait, time.Second)
 	for _, owner := range []string{"", "somebody else"} {
@@ -636,11 +636,9 @@ func TestAHolderThatMayNotBeMoved(t *testing.T) {
 				s.then("tomb", func(string) error { return syscall.EPERM })
 				f := e.appender("log")
 				e.add(f, "ours\n")
-				if owner == "" {
-					assert.Error(t, f.Sync())
-					assert.Equal(t, "old\n", e.readRemote("log"))
-					require.NoError(t, e.ext.Remove(h))
-				}
+				assert.Error(t, f.Sync())
+				assert.Equal(t, "old\n", e.readRemote("log"))
+				require.NoError(t, e.ext.Remove(h))
 				require.NoError(t, f.Sync())
 				require.NoError(t, f.Close())
 				assert.Equal(t, 1, s.count("tomb"))
