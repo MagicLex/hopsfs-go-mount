@@ -29,14 +29,23 @@ import (
 //     is missing in it and no reader finds other bytes.
 //   - Any other copy goes to <name>.conflict-<UTC time>, and the save answers ESTALE.
 //
-// Another client's save that lands between the check and the rename here is still replaced: HopsFS has no
+// Two mounts that save at the same moment cannot replace each other's save: mark.go. A client without the mark
+// can still replace one, or have its own replaced, between the check and the rename: HopsFS has no
 // compare-and-swap.
 
 // joinMaxBytes is the largest version that is joined: the whole file is fetched for it, and saved again.
 var joinMaxBytes uint64 = 64 << 20 // a variable for the tests
 
-// joinsPerSave bounds how often one save starts again because the file changed once more meanwhile.
+// One save starts again because the file changed once more meanwhile: joinsPerSave times, and a small file up to
+// joinsOfSmall times, as long as that sends no more than joinMaxBytes. So two mounts that save one log all the
+// time both have their turns: markFirst.
 const joinsPerSave = 2
+
+var joinsOfSmall = 60 // a variable for the tests
+
+func (file *FileINode) mayJoin() bool {
+	return file.joins < joinsPerSave || file.joins < joinsOfSmall && uint64(file.joins)*uint64(max(file.copyOf.size, 0)) < joinMaxBytes
+}
 
 var (
 	errNotJoined    = errors.New("the file is held in a way that keeps it as it is") // a program here would find another file under its handle
@@ -68,7 +77,7 @@ func (file *FileINode) setLocalCopy(stagingFile *os.File) error {
 	default:
 		file.copyOf = version{}
 	}
-	file.onHopsFS, file.edited, file.conflictPath, file.doubt = st.Size(), false, "", version{}
+	file.onHopsFS, file.edited, file.conflictPath, file.doubt = st.Size(), false, "", unanswered{}
 	file.cut, file.refused = false, span{}
 	return nil
 }
@@ -76,13 +85,11 @@ func (file *FileINode) setLocalCopy(stagingFile *os.File) error {
 // savedAs records that the whole copy, written bytes, is on HopsFS as the file id. Caller holds dataMutex.
 func (file *FileINode) savedAs(id uint64, written uint64) {
 	file.copyOf = version{id, int64(written)}
-	file.onHopsFS, file.edited, file.cut, file.conflictPath, file.doubt = int64(written), false, false, "", version{}
+	file.onHopsFS, file.edited, file.cut, file.conflictPath, file.doubt = int64(written), false, false, "", unanswered{}
 }
 
 // hasOtherVersion reports whether the name holds another version than the copy is of, or none any more:
-// a name that somebody deleted does not come back. It settles the doubt about an earlier save: when the
-// name holds that one, it has landed. With a third version there our rows may be in it or not, so nothing
-// is joined. Caller holds dataMutex.
+// a name that somebody deleted does not come back. Caller holds dataMutex.
 func (file *FileINode) hasOtherVersion(name string) (bool, error) {
 	if file.copyOf.id == 0 {
 		return false, nil
@@ -94,19 +101,13 @@ func (file *FileINode) hasOtherVersion(name string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if file.doubt.id != 0 && current.FileID == file.doubt.id {
-		file.savedAs(file.doubt.id, uint64(file.doubt.size)) // another client may have appended to it since
-	}
-	other := !file.copyOf.is(current)
-	file.edited = file.edited || file.doubt.id != 0 && other
-	file.doubt = version{}
-	return other, nil
+	return !file.copyOf.is(current), nil
 }
 
 // saveBesideOther saves the copy, which the hidden file h holds, beside another client's version: that
 // one is joined and the save starts again, or h becomes the conflict file. Caller holds dataMutex.
 func (file *FileINode) saveBesideOther(h *hiddenUpload, id uint64, lrwfp *LocalRWFileProxy) error {
-	if file.joins < joinsPerSave {
+	if file.mayJoin() {
 		err := file.join(lrwfp)
 		if err == nil {
 			file.joins++
@@ -289,7 +290,7 @@ func (file *FileINode) joinBesideWriter() {
 	file.lockFileHandles()
 	same := file.fileProxy == FileProxy(lrwfp)
 	file.unlockFileHandles()
-	if file.edited || file.copyOf.id == 0 || file.doubt.id != 0 || !same || file.pendingDFSWriter != nil {
+	if file.edited || file.copyOf.id == 0 || file.doubt.hidden != "" || !same || file.pendingDFSWriter != nil {
 		return
 	}
 	current, err := file.FileSystem.getDFSConnector().Stat(file.AbsolutePath())

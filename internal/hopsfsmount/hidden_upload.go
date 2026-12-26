@@ -17,7 +17,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/colinmarc/hdfs/v2"
 	"hopsworks.ai/hopsfsmount/internal/hopsfsmount/logger"
 )
 
@@ -63,7 +62,8 @@ func hiddenPrefix(name string) string {
 type hiddenUpload struct {
 	folder Pather // as the mount knows it: a rename of the folder here takes the file along
 	name   string
-	made   Attrs // with their mode, owner and group
+	made   Attrs  // with their mode, owner and group
+	marked string // the path of it that a mark names already: markFirst
 }
 
 // modeAndOwner is what a program here changed: a nil or empty one was left alone.
@@ -76,7 +76,8 @@ func (h *hiddenUpload) path() string { return path.Join(h.folder.AbsolutePath(),
 
 // createHidden makes the hidden file of this file's next save. Its name has a number of the node, as
 // two files here can have one name while they are saved: one that was renamed, and the next one. An
-// attempt writes over what the one before could not delete.
+// attempt writes over what the one before could not delete, unless a mark names that one: then it gets a
+// number of its own, so that nobody takes it for the marked one.
 // Must be called with dataMutex held
 func (file *FileINode) createHidden() (*hiddenUpload, HdfsWriter, error) {
 	file.nameMutex.Lock()
@@ -103,12 +104,27 @@ func (file *FileINode) createHidden() (*hiddenUpload, HdfsWriter, error) {
 }
 
 // takeName gives the hidden file that w has ended with written bytes the file's name, which may have changed since the
-// upload began. Must be called with dataMutex held
+// upload began. It waits while another mount's save holds the mark (mark.go). Must be called with dataMutex held
 func (file *FileINode) takeName(h *hiddenUpload, w HdfsWriter, written uint64) error {
+	for next := 0; ; {
+		holder, after, err := file.tryName(h, w, written, next)
+		if holder == "" {
+			return err
+		}
+		if err := file.waitForHolder(holder); err != nil {
+			return err
+		}
+		next = after
+	}
+}
+
+// tryName is one try of takeName, from the attribute next on. It returns the hidden file of a save that holds the
+// mark, with the attribute to try after it.
+func (file *FileINode) tryName(h *hiddenUpload, w HdfsWriter, written uint64, next int) (holder string, after int, err error) {
 	file.nameMutex.Lock()
 	defer file.nameMutex.Unlock()
 	if file.unlinked.Load() {
-		return syscall.ENOENT
+		return "", 0, syscall.ENOENT
 	}
 	defer file.holdPath()()
 	connector := file.FileSystem.getDFSConnector
@@ -117,34 +133,56 @@ func (file *FileINode) takeName(h *hiddenUpload, w HdfsWriter, written uint64) e
 	set := file.setSince
 	if set.mode != nil && *set.mode != h.made.Mode {
 		if err := connector().Chmod(h.path(), *set.mode); err != nil {
-			return uploadGone(err)
+			return "", 0, uploadGone(err)
 		}
 	}
 	user, group := cmp.Or(set.user, GetConnectionUser()), cmp.Or(set.group, h.made.DFSGroupName)
 	if user != GetConnectionUser() || group != h.made.DFSGroupName {
 		if err := connector().Chown(h.path(), user, group); err != nil {
-			return uploadGone(err)
+			return "", 0, uploadGone(err)
 		}
 	}
-	name := file.AbsolutePath()
-	if other, err := file.hasOtherVersion(name); err != nil {
-		return err
-	} else if other {
-		return errOtherVersion
-	}
-	err := connector().Rename2(h.path(), name, hdfs.RENAME_OPTION_NONE)
-	if err != nil {
-		if landed, statErr := connector().Stat(name); statErr != nil || landed.FileID != w.FileID() {
-			if _, goneErr := connector().Stat(h.path()); goneErr != nil {
-				file.doubt = version{w.FileID(), int64(written)} // the rename may have run
+	name, hidden, marked := file.AbsolutePath(), h.path(), false
+	if h.marked != "" {
+		if marked = true; h.marked != hidden { // the folder was renamed here since: a waiter takes this save for ended
+			file.removeHidden(h, nil)
+			return "", 0, errTakenOver
+		}
+	} else if file.copyOf.id != 0 {
+		if next == 0 { // a save that comes too late leaves no mark on the version that it finds
+			if other, err := file.hasOtherVersion(name); err != nil {
+				return "", 0, err
+			} else if other {
+				return "", 0, errOtherVersion
 			}
-			return uploadGone(err)
-		} // else HopsFS made the rename and its answer was lost
+		}
+		file.saveNumber = 0 // from here on a mark can name this hidden file
+		if holder, after, marked, err = file.setMark(name, hidden, next); err != nil || holder != "" {
+			return holder, after, err
+		}
+	}
+	if other, err := file.hasOtherVersion(name); err != nil {
+		return "", 0, err
+	} else if other {
+		return "", 0, errOtherVersion
+	}
+	switch err := connector().RenameOnce(hidden, name); {
+	case err == nil:
+	case marked && err == syscall.ENOENT:
+		file.removeTomb(tombOf(hidden))
+		return "", 0, errTakenOver
+	case err != syscall.ENOENT && (IsSuccessOrNonRetriableError(err) || !needsReconnect(err)):
+		return "", 0, err // HopsFS refused it
+	default:
+		file.doubt = unanswered{version{w.FileID(), int64(written)}, hidden}
+		if err := file.settle(); err != nil {
+			return "", 0, err
+		}
 	}
 	if file.copyOf.size > 0 { // what the old file held
 		file.FileSystem.quota.free(file.FileSystem.Clock.Now(), file.copyOf.size, 0)
 	}
-	return nil
+	return "", 0, nil
 }
 
 // uploadGone has the save start again when its hidden file is gone, as after another client's rename of

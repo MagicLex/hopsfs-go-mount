@@ -71,7 +71,7 @@ func expectUpload(mockCtrl *gomock.Controller, connector *MockHdfsAccessor, path
 		}
 		return nil
 	})
-	connector.EXPECT().Rename2(gomock.Any(), path, gomock.Any()).Return(nil)
+	connector.EXPECT().RenameOnce(gomock.Any(), path).Return(nil)
 	return connector.EXPECT().CreateFileWithGroup(gomock.Any(), gomock.Any(), true, gomock.Any()).Return(writer, nil)
 }
 

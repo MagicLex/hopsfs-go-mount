@@ -18,7 +18,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/colinmarc/hdfs/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -48,8 +47,8 @@ func (c *cutSaves) CreateFileWithGroup(p string, mode os.FileMode, overwrite boo
 	return &cutWriter{HdfsWriter: w, saves: c}, nil
 }
 
-func (c *cutSaves) Rename2(from, to string, options hdfs.RenameOptions) error {
-	if err := c.HdfsAccessor.Rename2(from, to, options); err != nil {
+func (c *cutSaves) RenameOnce(from, to string) error {
+	if err := c.HdfsAccessor.RenameOnce(from, to); err != nil {
 		return err
 	}
 	return c.at("rename")

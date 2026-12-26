@@ -74,7 +74,7 @@ type FileINode struct {
 	cut              bool          // a program made the file shorter than HopsFS has it, to write it anew
 	refused          span          // the bytes of it that the quota refused and that are still missing, so no save of it lands
 	edited           bool          // the local copy has had another change than an append since
-	doubt            version       // the file of a save whose rename may have run; id 0: none
+	doubt            unanswered    // the save whose rename may have run
 	joins            int           // of the save that runs
 	conflictPath     string        // where the copy went when another client had saved the file
 	conflictID       uint64        // the file that a save made there
@@ -408,7 +408,7 @@ func (file *FileINode) flushToDFS(operation string) error {
 		if err != nil && file.unlinkedByNow() {
 			continue // refused as the file is gone: a reconnect would only cut the writers of other files
 		}
-		if err == errJoined {
+		if err == errJoined || err == errTakenOver {
 			continue
 		}
 		if err == syscall.ESTALE { // the bytes are in the conflict file
@@ -502,6 +502,12 @@ func (file *FileINode) flushAttempt(operation string) (err error) {
 	}
 	file.unlockFileHandles()
 
+	if file.doubt.hidden != "" {
+		if err := file.settleFirst(); err != nil && err != errTakenOver {
+			return err
+		}
+	}
+
 	// If we have a pending writer from initial file creation, reuse it directly.
 	// This avoids the redundant Close+Remove+Recreate cycle for new files.
 	var w HdfsWriter
@@ -517,11 +523,27 @@ func (file *FileINode) flushAttempt(operation string) (err error) {
 			return createErr
 		}
 		defer func() {
-			if err != nil && err != errJoined && err != syscall.ESTALE {
+			if err != nil && err != errJoined && err != errTakenOver && err != syscall.ESTALE && file.doubt.hidden == "" {
 				err = uploadGone(err)
 				file.removeHidden(hidden, err)
 			}
 		}()
+	}
+
+	if hidden != nil && file.marksFirst() {
+		if err = file.markFirst(hidden); err != nil {
+			w.Close()
+			if err != errOtherVersion {
+				return err
+			}
+			file.removeHidden(hidden, nil)
+			if err = file.join(lrwfp); err == nil {
+				file.joins++
+				return errJoined
+			}
+			file.joins = joinsOfSmall // the next attempt uploads first, and finds out where its copy goes
+			return errTakenOver
+		}
 	}
 
 	//open the file for reading and upload to DFS

@@ -12,7 +12,6 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"path"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -130,6 +129,7 @@ func TestRowsOfTwoClientsBothStay(t *testing.T) {
 // The file changes again and again right before the save takes its place. Up to joinsPerSave times the
 // save starts again. After that our rows are in one conflict file, theirs in the log, and none in both.
 func TestAFileThatChangesDuringTheJoin(t *testing.T) {
+	setForTest(t, &joinsOfSmall, joinsPerSave)
 	for _, changes := range []int32{1, joinsPerSave + 1, joinsPerSave + 2} {
 		t.Run(fmt.Sprintf("changes=%d", changes), func(t *testing.T) {
 			held(t, func(t *testing.T, e *openEnv, size int) {
@@ -545,22 +545,33 @@ func TestANewLogOfTwoClientsHasBothRows(t *testing.T) {
 type lostSave struct {
 	HdfsAccessor
 	armed, away *atomic.Bool
-	notRun      bool  // the request was lost, not the answer
-	answer      error // errAway, or what a second try of the rename answers
+	notRun      bool // the request was lost, not the answer
+	again       bool // the call that moves the hidden file away is sent twice
 	after       func()
 }
 
 var errAway = errors.New("the connection ended before the answer")
 
-func (l lostSave) Rename2(oldPath, newPath string, options hdfs.RenameOptions) error {
-	armed := strings.HasPrefix(path.Base(oldPath), ".hopsfs-") && l.armed.CompareAndSwap(true, false)
+func (l lostSave) RenameOnce(oldPath, newPath string) error {
+	armed := l.armed.CompareAndSwap(true, false)
 	if !armed || !l.notRun {
-		if err := l.HdfsAccessor.Rename2(oldPath, newPath, options); err != nil || !armed {
+		if err := l.HdfsAccessor.RenameOnce(oldPath, newPath); err != nil || !armed {
 			return err
 		}
 	}
 	l.after()
-	return l.answer
+	return errAway
+}
+
+// Rename2 moves a hidden file to its tomb. A second try of it finds nothing, when the first one ran.
+func (l lostSave) Rename2(oldPath, newPath string, options hdfs.RenameOptions) error {
+	if l.away.Load() {
+		return errAway
+	}
+	if err := l.HdfsAccessor.Rename2(oldPath, newPath, options); err != nil || !l.again {
+		return err
+	}
+	return syscall.ENOENT
 }
 
 func (l lostSave) Stat(p string) (Attrs, error) {
@@ -578,9 +589,9 @@ func (l lostSave) OpenRead(p string) (ReadSeekCloser, error) {
 }
 
 func TestASaveWhoseAnswerIsLostWritesNoRowTwice(t *testing.T) {
-	for _, lost := range []string{"answer", "answer, tried again", "request"} {
+	for _, lost := range []string{"answer", "request", "request, and the tomb's answer"} {
 		for _, third := range []bool{false, true} {
-			if lost == "request" && third {
+			if lost != "answer" && third {
 				continue // that is another client's save before ours
 			}
 			for _, opened := range []bool{false, true} {
@@ -588,14 +599,10 @@ func TestASaveWhoseAnswerIsLostWritesNoRowTwice(t *testing.T) {
 					twoSizes(t, func(t *testing.T, e *openEnv, size int) {
 						first := strings.Repeat("o", size) + "\n"
 						e.writeRemote("log", first)
-						answer := errAway
-						if lost == "answer, tried again" {
-							answer = syscall.ENOENT
-						}
 						var armed, away atomic.Bool
 						theirs := first + "ours 1\ntheirs\n"
 						e.swapConnector(func(real HdfsAccessor) HdfsAccessor {
-							return lostSave{real, &armed, &away, lost == "request", answer, func() {
+							return lostSave{real, &armed, &away, lost != "answer", lost == "request, and the tomb's answer", func() {
 								if third {
 									e.replaceRemote("log", theirs)
 								} else {
@@ -667,7 +674,7 @@ func TestAnAppendToASaveWhoseAnswerIsLostStays(t *testing.T) {
 		e.writeRemote("log", first)
 		var armed, away atomic.Bool
 		e.swapConnector(func(real HdfsAccessor) HdfsAccessor {
-			return lostSave{real, &armed, &away, false, errAway, func() { away.Store(true) }}
+			return lostSave{real, &armed, &away, false, false, func() { away.Store(true) }}
 		})
 		f := e.appender("log")
 		defer f.Close()

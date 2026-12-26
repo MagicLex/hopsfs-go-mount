@@ -4,6 +4,7 @@ package hopsfsmount
 
 import (
 	"os"
+	"syscall"
 	"time"
 
 	"github.com/colinmarc/hdfs/v2"
@@ -169,6 +170,40 @@ func (fta *FaultTolerantHdfsAccessor) Rename2(oldPath string, newPath string, op
 		err := fta.Impl.Rename2(oldPath, newPath, options)
 		if IsSuccessOrNonRetriableError(err) || !op.ShouldRetry("[%s] Rename to %s: %s", oldPath, newPath, err) {
 			return err
+		} else if needsReconnect(err) {
+			fta.Impl.Close()
+		}
+	}
+}
+
+// RenameOnce sends the rename once. The next call makes a new connection when this one is not to be trusted.
+func (fta *FaultTolerantHdfsAccessor) RenameOnce(oldPath string, newPath string) error {
+	err := fta.Impl.RenameOnce(oldPath, newPath)
+	if !IsSuccessOrNonRetriableError(err) && needsReconnect(err) {
+		fta.Impl.Close()
+	}
+	return err
+}
+
+// SetMark: a second try that finds the first one's attribute says EEXIST, and the caller reads its own value.
+func (fta *FaultTolerantHdfsAccessor) SetMark(path string, j int, value string) error {
+	op := fta.RetryPolicy.StartOperation()
+	for {
+		err := fta.Impl.SetMark(path, j, value)
+		if err == syscall.ENOSPC || IsSuccessOrNonRetriableError(err) || !op.ShouldRetry("[%s] SetMark %d: %s", path, j, err) {
+			return err
+		} else if needsReconnect(err) {
+			fta.Impl.Close()
+		}
+	}
+}
+
+func (fta *FaultTolerantHdfsAccessor) Mark(path string, j int) (string, error) {
+	op := fta.RetryPolicy.StartOperation()
+	for {
+		value, err := fta.Impl.Mark(path, j)
+		if IsSuccessOrNonRetriableError(err) || !op.ShouldRetry("[%s] Mark %d: %s", path, j, err) {
+			return value, err
 		} else if needsReconnect(err) {
 			fta.Impl.Close()
 		}

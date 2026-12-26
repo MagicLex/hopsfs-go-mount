@@ -77,7 +77,7 @@ func TestFaultTolerantWriteFile(t *testing.T) {
 
 	hdfsAccessor.EXPECT().StatFs().Return(FsInfo{capacity: uint64(100), used: uint64(20), remaining: uint64(80)}, nil).AnyTimes()
 	hdfsAccessor.EXPECT().Remove("/testWriteFile_1").Return(nil).AnyTimes()
-	hdfsAccessor.EXPECT().Rename2(gomock.Any(), fileName, gomock.Any()).Return(nil).AnyTimes()
+	hdfsAccessor.EXPECT().RenameOnce(gomock.Any(), fileName).Return(nil).AnyTimes()
 	hdfsAccessor.EXPECT().CreateFileWithGroup(gomock.Any(), os.FileMode(0757), gomock.Any(), gomock.Any()).DoAndReturn(func(path string,
 		mode os.FileMode, overwrite bool, groupname string) (HdfsWriter, error) {
 		return hdfswriter, nil
@@ -235,7 +235,7 @@ func TestFlushKeepsTheClientOnASubtreeLock(t *testing.T) {
 	accepted.EXPECT().Close().Return(nil).AnyTimes()
 	hdfsAccessor.EXPECT().CreateFileWithGroup(fileName, gomock.Any(), gomock.Any(), gomock.Any()).Return(refused, nil)
 	hdfsAccessor.EXPECT().CreateFileWithGroup(gomock.Not(fileName), gomock.Any(), gomock.Any(), gomock.Any()).Return(accepted, nil)
-	hdfsAccessor.EXPECT().Rename2(gomock.Not(fileName), fileName, gomock.Any()).Return(nil)
+	hdfsAccessor.EXPECT().RenameOnce(gomock.Not(fileName), fileName).Return(nil)
 	hdfsAccessor.EXPECT().Remove(fileName).Return(nil).AnyTimes()
 	hdfsAccessor.EXPECT().Stat(fileName).Return(Attrs{Name: fileName}, nil).AnyTimes()
 	hdfsAccessor.EXPECT().Chown(fileName, gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
