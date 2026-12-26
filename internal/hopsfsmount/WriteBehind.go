@@ -373,13 +373,20 @@ func (wb *WriteBehind) waitUntil(deadline time.Time) {
 }
 
 // Waits until generation gen of file landed, or failed. Used by fsync.
-func (wb *WriteBehind) await(p string, gen uint64) error {
+func (wb *WriteBehind) await(file *FileINode, p string, gen uint64) error {
 	wb.mu.Lock()
 	defer wb.mu.Unlock()
+	e := wb.entries[p]
+	if e == nil || e.file != file { // renamed since, or landed and released
+		for _, other := range wb.entries {
+			if other.file == file {
+				e = other
+			}
+		}
+	}
 	for {
-		e, ok := wb.entries[p]
-		if !ok {
-			return nil // landed and released
+		if e == nil || wb.entries[e.path] != e || e.file != file {
+			return nil // landed and released, or the file was deleted
 		}
 		if e.landed >= gen {
 			return nil
@@ -785,6 +792,13 @@ func (wb *WriteBehind) doubts(e *wbEntry, tuple Attrs, temp string, inDoubt bool
 // joinOrConflict: another client saved the file. Rows added here go behind that version, and the save
 // starts again (errJoined). Any other change goes to the conflict file. Caller holds file.dataMutex.
 func (wb *WriteBehind) joinOrConflict(e *wbEntry, p, temp string, tuple Attrs, gen uint64, mayJoin bool, lrwfp *LocalRWFileProxy) (Attrs, string, error) {
+	wb.mu.Lock()
+	moved := e.path != p || wb.onTheMove(p)
+	wb.mu.Unlock()
+	if moved { // renamed here, and by no other client: the content goes to the path that the file has then
+		wb.removeTemp(temp, placed{})
+		return Attrs{}, "", errTempGone
+	}
 	if mayJoin {
 		_, err := e.file.join(p, lrwfp)
 		if err == nil {

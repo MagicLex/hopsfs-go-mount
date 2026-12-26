@@ -464,6 +464,77 @@ func TestASaveDoesNotWaitForItself(t *testing.T) {
 	})
 }
 
+// A rename here is on its way when the save of new rows begins, and it reaches HopsFS after the save's last look at the
+// path, or after its mark. The save goes along, and takes the missing name for no other client's delete.
+func TestARenameThatLandsBesideAMark(t *testing.T) {
+	for _, step := range []string{"mark", "stat"} {
+		t.Run("before the "+step, func(t *testing.T) {
+			withOwnTag(t, func(e *wbEnv) {
+				e.t = t
+				e.writeRemote("log", "old\n")
+				s, wb := e.steps("log"), e.fs.WB
+				renamed := make(chan struct{})
+				land := func(string) error {
+					ended := wb.moving(s.name)
+					assert.NoError(t, e.ext.Rename(s.name, e.remote("log.1")))
+					go func() {
+						time.Sleep(500 * time.Millisecond)
+						wb.renamed(s.name, e.remote("log.1"))
+						ended()
+						close(renamed)
+					}()
+					return nil
+				}
+				if step == "mark" {
+					s.then("mark", land)
+				} else {
+					s.then("mark", func(string) error { s.then("stat", land); return nil })
+				}
+				f := e.appender("log")
+				defer f.Close()
+				e.add(f, "ours\n")
+				require.NoError(t, f.Sync())
+				<-renamed
+				assert.Equal(t, "old\nours\n", e.readRemote("log.1"))
+				assert.True(t, e.gone("log"))
+				assert.Empty(t, e.conflictFiles("log"))
+				assert.Empty(t, e.hidden())
+			})
+		})
+	}
+}
+
+// A rename ends between the moment when an fsync queues its upload and the one when it begins to wait: the wait gets the
+// path from before, and still ends with the upload.
+func TestAnFsyncFindsItsUploadAfterARename(t *testing.T) {
+	withOwnTag(t, func(e *wbEnv) {
+		e.writeRemote("log", "old\n")
+		s, wb := e.steps("log"), e.fs.WB
+		held, begun := make(chan struct{}), make(chan struct{})
+		s.then("mark", func(string) error { close(begun); <-held; return nil })
+		f := e.appender("log")
+		e.add(f, "ours\n")
+		require.NoError(t, f.Close())
+		<-begun
+		wb.mu.Lock()
+		file, gen := wb.entries[s.name].file, wb.entries[s.name].staged
+		wb.mu.Unlock()
+		require.NoError(t, e.ext.Rename(s.name, e.remote("log.1")))
+		wb.renamed(s.name, e.remote("log.1"))
+		done := make(chan error, 1)
+		go func() { done <- wb.await(file, s.name, gen) }()
+		select {
+		case err := <-done:
+			t.Errorf("the fsync did not wait: %v", err)
+		case <-time.After(300 * time.Millisecond):
+		}
+		close(held)
+		require.NoError(t, <-done)
+		assert.Equal(t, "old\nours\n", e.readRemote("log.1"))
+		assert.Empty(t, e.conflictFiles("log"))
+	})
+}
+
 // HopsFS refuses to move the hidden file of a save that hangs, as in a sticky folder. Its user cannot replace the file
 // there either, so the save goes on.
 func TestAHolderThatMayNotBeMoved(t *testing.T) {

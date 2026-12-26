@@ -590,7 +590,7 @@ func (file *FileINode) fsyncWriteBehind() error {
 		}
 	}
 	file.unlockData()
-	return wb.await(path, gen)
+	return wb.await(file, path, gen)
 }
 
 // Invalidates metadata cache, so next ls or stat gives up-to-date file attributes
