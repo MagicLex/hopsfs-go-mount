@@ -640,3 +640,78 @@ func TestAReaderBesideEachFsync(t *testing.T) {
 		assert.Greater(e.t, reads, failed)
 	})
 }
+
+// Readers beside a program that writes with O_DSYNC, on mounts without the page cache as in a model deployment. In
+// its own pod a file that is open and one that is opened anew have each row at once, another pod has it when the
+// write answers, and nobody reads anything but the rows in their order.
+func TestReadersBesideASyncWriter(t *testing.T) {
+	bin := buildMountBinary(t)
+	withOpenEnv(t, func(t *testing.T, e *openEnv) {
+		first := strings.Repeat("o", 300<<10) + "\n"
+		e.writeRemote("log", first)
+		pod := startMountProcess(t, bin, e.dir, nil, "-delaySyncUntilClose=false", "-fsyncPace=0", "-enablePageCache=false")
+		other := startMountProcess(t, bin, e.dir, nil, "-enablePageCache=false")
+		log := path.Join(pod.dir, "log")
+		open, err := os.Open(log)
+		require.NoError(t, err)
+		defer open.Close()
+		f, err := os.OpenFile(log, os.O_RDWR|os.O_APPEND|unix.O_DSYNC, 0)
+		require.NoError(t, err)
+		defer f.Close()
+
+		row := func(i int) string { return fmt.Sprintf("row %d, %s\n", i, strings.Repeat("r", 5000)) }
+		const rows = 20
+		all := first
+		for i := range rows {
+			all += row(i)
+		}
+		kept := func(h *os.File) func() (string, error) {
+			return func() (string, error) {
+				b, err := io.ReadAll(io.NewSectionReader(h, 0, int64(len(all))+1))
+				return string(b), err
+			}
+		}
+		anew := func(name string) func() (string, error) {
+			return func() (string, error) { b, err := os.ReadFile(name); return string(b), err }
+		}
+		readers := map[string]func() (string, error){"the writer": kept(f), "a file open beside it": kept(open), "a new open beside it": anew(log),
+			"another pod": anew(path.Join(other.dir, "log"))}
+		var ended atomic.Bool
+		var done sync.WaitGroup
+		for who, read := range readers {
+			done.Add(1)
+			go func() {
+				defer done.Done()
+				reads, failed := 0, 0
+				for ; !ended.Load(); reads++ {
+					got, err := read()
+					if err != nil {
+						failed++ // another pod's read of a file that is replaced meanwhile, HABLE-488
+						continue
+					}
+					assert.True(t, len(got) >= len(first) && strings.HasPrefix(all, got), "%s: %d bytes", who, len(got))
+				}
+				t.Logf("MEASURED %s: %d reads, %d failed", who, reads, failed)
+				assert.Greater(t, reads, failed, who)
+				if who != "another pod" {
+					assert.Zero(t, failed, who)
+				}
+			}()
+		}
+		want := first
+		for i := range rows {
+			_, err := f.WriteString(row(i))
+			require.NoError(t, err)
+			want += row(i)
+			same(t, want, e.readRemote("log"), "on HopsFS")
+			for who, read := range readers {
+				if got, err := read(); who != "another pod" || err == nil {
+					require.NoError(t, err, who)
+					same(t, want, got, who)
+				}
+			}
+		}
+		ended.Store(true)
+		done.Wait()
+	})
+}
