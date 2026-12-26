@@ -37,14 +37,34 @@ import (
 var joinMaxBytes uint64 = 64 << 20 // a variable for the tests
 
 // One save starts again because the file changed once more meanwhile: joinsPerSave times, and a small file up to
-// joinsOfSmall times, as long as that sends no more than joinMaxBytes. So two mounts that save one log all the
-// time both have their turns: markFirst.
+// joinsOfSmall times, as long as that sends no more than joinMaxBytes and joinUntil has not passed. So two mounts
+// that save one log all the time both have their turns: markFirst.
 const joinsPerSave = 2
 
 var joinsOfSmall = 60 // a variable for the tests
 
 func (file *FileINode) mayJoin() bool {
-	return file.joins < joinsPerSave || file.joins < joinsOfSmall && uint64(file.joins)*uint64(max(file.copyOf.size, 0)) < joinMaxBytes
+	return file.joins < joinsPerSave || file.joins < joinsOfSmall && uint64(file.joins)*uint64(max(file.copyOf.size, 0)) < joinMaxBytes &&
+		file.FileSystem.Clock.Now().Before(file.joinUntil)
+}
+
+// joinOther joins another client's version in a save. errJoined: the save starts again. nil: our copy cannot go behind
+// that version. Any other error: HopsFS is away, and the next save joins. Caller holds dataMutex.
+func (file *FileINode) joinOther(lrwfp *LocalRWFileProxy) error {
+	if !file.mayJoin() {
+		return nil
+	}
+	err := file.join(lrwfp)
+	if err == nil {
+		file.joins++
+		return errJoined
+	}
+	if err != errNotJoined && err != syscall.EFBIG {
+		if _, err := file.FileSystem.getDFSConnector().Stat(file.AbsolutePath()); err != nil && err != syscall.ENOENT {
+			return err
+		}
+	}
+	return nil
 }
 
 var (
@@ -78,14 +98,14 @@ func (file *FileINode) setLocalCopy(stagingFile *os.File) error {
 		file.copyOf = version{}
 	}
 	file.onHopsFS, file.edited, file.conflictPath, file.doubt = st.Size(), false, "", unanswered{}
-	file.cut, file.refused = false, span{}
+	file.cut, file.refused, file.marked = false, span{}, nil
 	return nil
 }
 
 // savedAs records that the whole copy, written bytes, is on HopsFS as the file id. Caller holds dataMutex.
 func (file *FileINode) savedAs(id uint64, written uint64) {
 	file.copyOf = version{id, int64(written)}
-	file.onHopsFS, file.edited, file.cut, file.conflictPath, file.doubt = int64(written), false, false, "", unanswered{}
+	file.onHopsFS, file.edited, file.cut, file.conflictPath, file.doubt, file.marked = int64(written), false, false, "", unanswered{}, nil
 }
 
 // hasOtherVersion reports whether the name holds another version than the copy is of, or none any more:
@@ -107,17 +127,11 @@ func (file *FileINode) hasOtherVersion(name string) (bool, error) {
 // saveBesideOther saves the copy, which the hidden file h holds, beside another client's version: that
 // one is joined and the save starts again, or h becomes the conflict file. Caller holds dataMutex.
 func (file *FileINode) saveBesideOther(h *hiddenUpload, id uint64, lrwfp *LocalRWFileProxy) error {
-	if file.mayJoin() {
-		err := file.join(lrwfp)
-		if err == nil {
-			file.joins++
-			return errJoined
+	if err := file.joinOther(lrwfp); err != nil {
+		if err == errJoined && file.saveNumber == 0 { // a mark can name h, so the next attempt does not write over it
+			file.removeHidden(h, nil)
 		}
-		if err != errNotJoined && err != syscall.EFBIG {
-			if _, statErr := file.FileSystem.getDFSConnector().Stat(file.AbsolutePath()); statErr != nil && statErr != syscall.ENOENT {
-				return statErr // HopsFS is away: the next save joins
-			}
-		}
+		return err
 	}
 
 	file.nameMutex.Lock()

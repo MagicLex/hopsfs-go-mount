@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"fmt"
+	"io"
 	"os"
 	"path"
 	"regexp"
@@ -63,7 +64,9 @@ type hiddenUpload struct {
 	folder Pather // as the mount knows it: a rename of the folder here takes the file along
 	name   string
 	made   Attrs  // with their mode, owner and group
-	marked string // the path of it that a mark names already: markFirst
+	marked mark   // on the version that it replaces; empty: none
+	more   string // the hidden file that has the mark, moreMarks; "": the replaced file itself
+	place  int    // of the mark there
 }
 
 // modeAndOwner is what a program here changed: a nil or empty one was left alone.
@@ -142,22 +145,13 @@ func (file *FileINode) tryName(h *hiddenUpload, w HdfsWriter, written uint64, ne
 			return "", 0, uploadGone(err)
 		}
 	}
-	name, hidden, marked := file.AbsolutePath(), h.path(), false
-	if h.marked != "" {
-		if marked = true; h.marked != hidden { // the folder was renamed here since: a waiter takes this save for ended
-			file.removeHidden(h, nil)
-			return "", 0, errTakenOver
-		}
-	} else if file.copyOf.id != 0 {
-		if next == 0 { // a save that comes too late leaves no mark on the version that it finds
-			if other, err := file.hasOtherVersion(name); err != nil {
-				return "", 0, err
-			} else if other {
-				return "", 0, errOtherVersion
-			}
-		}
-		file.saveNumber = 0 // from here on a mark can name this hidden file
-		if holder, after, marked, err = file.setMark(name, hidden, next); err != nil || holder != "" {
+	name, hidden := file.AbsolutePath(), h.path()
+	if file.copyOf.id != 0 && (path.Dir(hidden) != path.Dir(name) || h.marked.hidden != "" && h.marked.hidden != hidden) {
+		file.removeHidden(h, nil) // the file or its folder was renamed here since: nobody waits for this save, mark.holder
+		return "", 0, errTakenOver
+	}
+	if h.marked.hidden == "" && file.copyOf.id != 0 {
+		if holder, after, err := file.markVersion(h, next); err != nil || holder != "" {
 			return holder, after, err
 		}
 	}
@@ -166,13 +160,19 @@ func (file *FileINode) tryName(h *hiddenUpload, w HdfsWriter, written uint64, ne
 	} else if other {
 		return "", 0, errOtherVersion
 	}
+	if lost, err := file.markLost(h); err != nil {
+		return "", 0, err
+	} else if lost {
+		file.removeHidden(h, nil)
+		return "", 0, errTakenOver
+	}
 	switch err := connector().RenameOnce(hidden, name); {
 	case err == nil:
-	case marked && err == syscall.ENOENT:
+	case h.marked.hidden != "" && err == syscall.ENOENT:
 		file.removeTomb(tombOf(hidden))
 		return "", 0, errTakenOver
-	case err != syscall.ENOENT && (IsSuccessOrNonRetriableError(err) || !needsReconnect(err)):
-		return "", 0, err // HopsFS refused it
+	case err != syscall.ENOENT && err != io.EOF && (IsSuccessOrNonRetriableError(err) || !needsReconnect(err)):
+		return "", 0, err // HopsFS refused it. EOF is a namenode that closed the connection, and no answer
 	default:
 		file.doubt = unanswered{version{w.FileID(), int64(written)}, hidden}
 		if err := file.settle(); err != nil {
@@ -194,13 +194,16 @@ func uploadGone(err error) error {
 	return err
 }
 
-// removeHidden deletes the hidden file of a save that failed with cause. HopsFS is not asked when it did
+// removeHidden deletes the hidden file of a save that failed with cause, or its tomb when another mount took it over.
+// HopsFS is not asked when it did
 // not answer the save: the next attempt writes over the file, or a listing deletes it one day.
 func (file *FileINode) removeHidden(h *hiddenUpload, cause error) {
 	if !IsSuccessOrNonRetriableError(cause) && needsReconnect(cause) {
 		return
 	}
-	if err := file.FileSystem.getDFSConnector().Remove(h.path()); err != nil && err != syscall.ENOENT {
+	if err := file.FileSystem.getDFSConnector().Remove(h.path()); err == syscall.ENOENT && h.marked.hidden != "" {
+		file.removeTomb(tombOf(h.marked.hidden))
+	} else if err != nil && err != syscall.ENOENT {
 		logger.Warn("The hidden file of a failed save stays", file.logInfo(logger.Fields{Operation: Flush, To: h.path(), Error: err}))
 	}
 }
@@ -226,12 +229,12 @@ func (filesystem *FileSystem) removeLeft(dir string, entries []Attrs, atMost int
 }
 
 // removeHiddenFile deletes a hidden file that a mount left, when it is still the one that was listed:
-// HopsFS deletes by name, and a mount uses a name again.
+// HopsFS deletes by name, and a mount uses a name again. A new time says that it has a new mark, moreMarks.
 func (filesystem *FileSystem) removeHiddenFile(dir string, a Attrs) bool {
 	p := path.Join(dir, a.Name)
 	current, err := filesystem.getDFSConnector().Stat(p)
 	if err == nil {
-		if current.FileID != a.FileID {
+		if current.FileID != a.FileID || !current.Mtime.Equal(a.Mtime) {
 			return false
 		}
 		err = filesystem.getDFSConnector().Remove(p)

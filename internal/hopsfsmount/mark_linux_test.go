@@ -8,6 +8,7 @@ package hopsfsmount
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"path"
 	"strings"
@@ -51,8 +52,40 @@ func (s steps) SetMark(p string, j int, value string) error {
 }
 
 func (s steps) Mark(p string, j int) (string, error) {
-	s.at("read", "", p)
+	if hiddenUploadName.MatchString(path.Base(p)) {
+		s.at("read more", "", p)
+	} else {
+		s.at("read", "", p)
+	}
 	return s.HdfsAccessor.Mark(p, j)
+}
+
+func (s steps) Stat(p string) (Attrs, error) {
+	if err := s.at("stat", "", p); err != nil {
+		return Attrs{}, err
+	}
+	return s.HdfsAccessor.Stat(p)
+}
+
+func (s steps) Rename2(from, to string, options hdfs.RenameOptions) error {
+	if to == tombOf(from) {
+		if err := s.at("tomb", from, to); err != nil {
+			return err
+		}
+	}
+	return s.HdfsAccessor.Rename2(from, to, options)
+}
+
+func (s steps) CreateFileWithGroup(p string, mode os.FileMode, overwrite bool, group string) (HdfsWriter, error) {
+	s.at("create", p, "")
+	return s.HdfsAccessor.CreateFileWithGroup(p, mode, overwrite, group)
+}
+
+// then has fn run before the next call of that name.
+func (s steps) then(call string, fn func(hidden, name string) error) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	s.before[call] = fn
 }
 
 func (s steps) RenameOnce(hidden, name string) error {
@@ -109,7 +142,7 @@ func besideAnother(t *testing.T, fn func(t *testing.T, e *openEnv, s steps, thei
 func TestASaveBetweenTheLookAndTheRenameStays(t *testing.T) {
 	besideAnother(t, func(t *testing.T, e *openEnv, s steps, theirs string) {
 		done := make(chan error, 1)
-		s.before["rename"] = func(string, string) error {
+		s.then("rename", func(string, string) error {
 			go func() { done <- addRow(theirs, "theirs\n") }()
 			select {
 			case err := <-done: // a mount without the mark is through by now
@@ -117,7 +150,7 @@ func TestASaveBetweenTheLookAndTheRenameStays(t *testing.T) {
 			case <-time.After(3 * time.Second):
 			}
 			return nil
-		}
+		})
 		require.NoError(t, addRow(e.local("log"), "ours\n"))
 		require.NoError(t, <-done)
 		assert.ElementsMatch(t, []string{"ours", "theirs"}, e.rows("log")[1:])
@@ -128,7 +161,7 @@ func TestASaveBetweenTheLookAndTheRenameStays(t *testing.T) {
 // The same row from both, as two programs that write "ok" each time: two are there.
 func TestTheSameRowFromTwoMountsStandsTwice(t *testing.T) {
 	besideAnother(t, func(t *testing.T, e *openEnv, s steps, theirs string) {
-		s.before["mark"] = func(string, string) error { return addRow(theirs, "ok\n") }
+		s.then("mark", func(string, string) error { return addRow(theirs, "ok\n") })
 		require.NoError(t, addRow(e.local("log"), "ok\n"))
 		assert.Equal(t, []string{"ok", "ok"}, e.rows("log")[1:])
 		assert.Empty(t, e.conflictFiles("log"))
@@ -140,7 +173,7 @@ func TestTheSameRowFromTwoMountsStandsTwice(t *testing.T) {
 func TestASaveThatWasTakenOverStartsAgain(t *testing.T) {
 	besideAnother(t, func(t *testing.T, e *openEnv, s steps, theirs string) {
 		var hidden atomic.Value
-		s.before["rename"] = func(h, _ string) error { hidden.Store(h); return addRow(theirs, "theirs\n") }
+		s.then("rename", func(h, _ string) error { hidden.Store(h); return addRow(theirs, "theirs\n") })
 		require.NoError(t, addRow(e.local("log"), "ours\n"))
 		assert.Equal(t, []string{"theirs", "ours"}, e.rows("log")[1:])
 		assert.Empty(t, e.conflictFiles("log"))
@@ -155,7 +188,7 @@ func TestASaveWhoseHiddenFileIsDeletedAtItsRenameLands(t *testing.T) {
 	twoSizes(t, func(t *testing.T, e *openEnv, size int) {
 		e.writeRemote("log", strings.Repeat("o", size)+"\n")
 		s := e.steps()
-		s.before["rename"] = func(h, _ string) error { return e.ext.Remove(h) }
+		s.then("rename", func(h, _ string) error { return e.ext.Remove(h) })
 		require.NoError(t, addRow(e.local("log"), "ours\n"))
 		assert.Equal(t, []string{"ours"}, e.rows("log")[1:])
 		assert.Empty(t, e.conflictFiles("log"))
@@ -180,25 +213,28 @@ func TestARenameWithoutAnAnswer(t *testing.T) {
 			require.NoError(e.t, addRow(theirs, "theirs\n"))
 		}, nil},
 	} {
-		t.Run(what, func(t *testing.T) {
-			besideAnother(t, func(t *testing.T, e *openEnv, s steps, theirs string) {
-				var hidden atomic.Value
-				s.before["rename"] = func(h, name string) error { hidden.Store(h); c.then(e, theirs, h, name); return errAway }
-				err := addRow(e.local("log"), "ours\n")
-				assert.Error(t, e.ext.Rename(hidden.Load().(string), e.remote("log")), "the rename arrives late and finds nothing")
-				if c.rows == nil {
-					assert.ErrorIs(t, err, syscall.ESTALE)
-					assert.Equal(t, []string{"ours", "theirs"}, e.rows("log")[1:])
-					made := e.conflictFiles("log")
-					require.Len(t, made, 1)
-					assert.Equal(t, []string{"ours"}, e.rows(made[0])[1:])
-					return
-				}
-				require.NoError(t, err)
-				assert.Equal(t, c.rows, e.rows("log")[1:])
-				assert.Empty(t, e.conflictFiles("log"))
+		// A namenode that stops closes the connection, and the client says EOF.
+		for _, lost := range []error{errAway, io.EOF} {
+			t.Run(fmt.Sprintf("%s, %v", what, lost), func(t *testing.T) {
+				besideAnother(t, func(t *testing.T, e *openEnv, s steps, theirs string) {
+					var hidden atomic.Value
+					s.then("rename", func(h, name string) error { hidden.Store(h); c.then(e, theirs, h, name); return lost })
+					err := addRow(e.local("log"), "ours\n")
+					assert.Error(t, e.ext.Rename(hidden.Load().(string), e.remote("log")), "the rename arrives late and finds nothing")
+					if c.rows == nil {
+						assert.ErrorIs(t, err, syscall.ESTALE)
+						assert.Equal(t, []string{"ours", "theirs"}, e.rows("log")[1:])
+						made := e.conflictFiles("log")
+						require.Len(t, made, 1)
+						assert.Equal(t, []string{"ours"}, e.rows(made[0])[1:])
+						return
+					}
+					require.NoError(t, err)
+					assert.Equal(t, c.rows, e.rows("log")[1:])
+					assert.Empty(t, e.conflictFiles("log"))
+				})
 			})
-		})
+		}
 	}
 }
 
@@ -232,18 +268,18 @@ func TestAHolderThatHangsIsTakenOver(t *testing.T) {
 				s := e.steps()
 				rows := []string{"ours"}
 				var held atomic.Value
-				s.before["mark"] = func(string, string) error {
+				s.then("mark", func(string, string) error {
 					held.Store(e.markOf("d/log", 0, e.id("d/log")))
 					if appended {
 						e.appendExternal("d/log", "theirs\n")
 					}
 					return nil
-				}
+				})
 				if appended {
 					rows = []string{"theirs", "ours"}
 				}
 				moved := make(chan bool, 1)
-				s.before["read"] = func(string, string) error {
+				s.then("read", func(string, string) error {
 					go func() {
 						time.Sleep(300 * time.Millisecond)
 						assert.NoError(t, os.Mkdir(e.local("e"), 0755))
@@ -251,7 +287,7 @@ func TestAHolderThatHangsIsTakenOver(t *testing.T) {
 						moved <- true
 					}()
 					return nil
-				}
+				})
 				start := time.Now()
 				require.NoError(t, addRow(e.local("d/log"), "ours\n"))
 				assert.Greater(t, time.Since(start), markWait, "it waits for the holder")
@@ -267,43 +303,53 @@ func TestAHolderThatHangsIsTakenOver(t *testing.T) {
 	}
 }
 
-// A save that lost its turn marks first and then uploads. The folder is renamed here meanwhile, so its mark names a
-// path that is gone, and another mount that waits takes it for ended: it marks, looks, and is about to rename. This
-// save does not rename any more. It starts again, and takes over from the other one.
-func TestARenameOfTheFolderAfterTheMark(t *testing.T) {
+// A save that lost its turn marks first and then uploads. The folder is renamed here meanwhile, or the file goes to
+// another folder, so nobody waits for the hidden file that the mark names: another mount marks, looks, and is about to
+// rename. This save does not rename any more. It starts again, and takes over from the other one.
+func TestARenameAfterTheMark(t *testing.T) {
 	setForTest(t, &markWait, 2*time.Second)
-	withOpenEnv(t, func(t *testing.T, e *openEnv) {
-		require.NoError(t, e.ext.Mkdir(e.remote("d"), 0755))
-		e.writeRemote("d/log", "old\n")
-		saves := &cutSaves{}
-		e.swapConnector(func(real HdfsAccessor) HdfsAccessor { saves.HdfsAccessor = real; return saves })
-		s := e.steps()
-		s.before["mark"] = func(string, string) error { e.appendExternal("d/log", "theirs\n"); return nil }
-		f := e.appender("d/log")
-		e.add(f, "ours\n")
-		var other atomic.Value
-		cut := func(at string) error {
-			if at != "write" || s.count("mark") < 2 || other.Load() != nil {
-				return nil
-			}
-			assert.NoError(t, os.Rename(e.local("d"), e.local("d2")))
-			c := e.fs.getDFSConnector
-			for j := 0; ; j++ {
-				there, err := c().Mark(e.remote("d2/log"), j)
-				if assert.NoError(t, err); there == "" {
-					other.Store(e.markOf("d2/log", j, e.id("d2/log")))
-					return nil
+	for _, c := range []struct{ what, from, to, log string }{
+		{"of the folder", "d", "d2", "d2/log"},
+		{"of the file to another folder", "d/log", "e/log", "e/log"},
+	} {
+		t.Run(c.what, func(t *testing.T) {
+			withOpenEnv(t, func(t *testing.T, e *openEnv) {
+				require.NoError(t, e.ext.Mkdir(e.remote("d"), 0755))
+				require.NoError(t, e.ext.Mkdir(e.remote("e"), 0755))
+				e.writeRemote("d/log", "old\n")
+				saves := &cutSaves{}
+				e.swapConnector(func(real HdfsAccessor) HdfsAccessor { saves.HdfsAccessor = real; return saves })
+				s := e.steps()
+				s.then("mark", func(string, string) error { e.appendExternal("d/log", "theirs\n"); return nil })
+				f := e.appender("d/log")
+				e.add(f, "ours\n")
+				var other atomic.Value
+				cut := func(at string) error {
+					if at != "write" || s.count("mark") < 2 || other.Load() != nil {
+						return nil
+					}
+					assert.NoError(t, os.Rename(e.local(c.from), e.local(c.to)))
+					connector := e.fs.getDFSConnector
+					for j := 0; ; j++ {
+						there, err := connector().Mark(e.remote(c.log), j)
+						if assert.NoError(t, err); there == "" {
+							other.Store(e.markOf(c.log, j, e.id(c.log)))
+							return nil
+						}
+						if holder := parseMark(there).holder(e.remote(c.log), e.id(c.log)); holder != "" {
+							_, err = connector().Stat(holder)
+							assert.Equal(t, syscall.ENOENT, err, "no holder is there")
+						}
+					}
 				}
-				_, err = c().Stat(parseMark(there).hidden)
-				assert.Equal(t, syscall.ENOENT, err, "no holder is there")
-			}
-		}
-		saves.cut.Store(&cut)
-		require.NoError(t, f.Close())
-		require.NotNil(t, other.Load())
-		assert.Error(t, e.ext.Rename(other.Load().(string), e.remote("d2/log")), "the other one was taken over")
-		assert.Equal(t, "old\ntheirs\nours\n", e.readRemote("d2/log"))
-	})
+				saves.cut.Store(&cut)
+				require.NoError(t, f.Close())
+				require.NotNil(t, other.Load())
+				assert.Error(t, e.ext.Rename(other.Load().(string), e.remote(c.log)), "the other one was taken over")
+				assert.Equal(t, "old\ntheirs\nours\n", e.readRemote(c.log))
+			})
+		})
+	}
 }
 
 // Marks of savers with an older copy hold nobody up, also when they take every place that the file has: then the
@@ -322,7 +368,7 @@ func TestMarksOfOlderVersions(t *testing.T) {
 					if held {
 						on := "log"
 						if marks == maxMarks {
-							on = path.Base(moreMarks(e.remote("log"), e.id("log"), 1))
+							on = path.Base(moreMarks(e.remote("log"), e.id("log")))
 							e.writeRemote(on, "")
 						}
 						holder = e.markOf("log", maxMarks+1, 0) // its file alone: HopsFS has no such place
@@ -342,6 +388,226 @@ func TestMarksOfOlderVersions(t *testing.T) {
 			})
 		}
 	}
+}
+
+// fillMarks takes every place of the log with marks of saves that failed.
+func (e *openEnv) fillMarks(on string, id uint64) {
+	for j := range maxMarks {
+		gone := e.remote(path.Base(hiddenBeside(e.remote("log"), fmt.Sprint("gone ", j))))
+		require.NoError(e.t, e.ext.CreateXAttr(e.remote(on), fmt.Sprintf("%s%d", markKey, j), mark{id, gone}.String()))
+	}
+}
+
+// Somebody who may write the log has set an attribute that names other files of the user who saves it. None of them
+// moves, and nobody waits.
+func TestAMarkThatNamesAnotherFileMovesNothing(t *testing.T) {
+	withOpenEnv(t, func(t *testing.T, e *openEnv) {
+		hidden := path.Base(hiddenBeside(e.remote("log"), "of another folder"))
+		require.NoError(t, e.ext.Mkdir(e.remote("d"), 0755))
+		for _, name := range []string{"d/table.csv", "table.csv", "d/" + hidden} {
+			e.writeRemote(name, name)
+		}
+		for i, named := range []string{e.remote("d/table.csv"), e.remote("table.csv"), e.remote("d"), e.remote("d/" + hidden),
+			e.dir + "/d/../table.csv", "table.csv", ""} {
+			log := fmt.Sprintf("log-%d", i)
+			e.writeRemote(log, "old\n")
+			require.NoError(t, e.ext.CreateXAttr(e.remote(log), markKey+"0", mark{e.id(log), named}.String()))
+			start := time.Now()
+			require.NoError(t, addRow(e.local(log), "ours\n"), named)
+			assert.Less(t, time.Since(start), markWait, named)
+			assert.Equal(t, "old\nours\n", e.readRemote(log), named)
+		}
+		for _, name := range []string{"d/table.csv", "table.csv", "d/" + hidden} {
+			assert.Equal(t, name, e.readRemote(name))
+		}
+	})
+}
+
+// All places of the log are taken, and the file with the further ones is older than what a listing deletes. A listing
+// runs while this mount's mark stands there: after the look, or, as an older mount's can, before the mark is asked for
+// once more. Another mount saves meanwhile, and both rows are there.
+func TestAListingBesideAMarkInTheHiddenFile(t *testing.T) {
+	for _, byAnOlderMount := range []bool{false, true} {
+		t.Run(fmt.Sprintf("by an older mount=%v", byAnOlderMount), func(t *testing.T) {
+			besideAnother(t, func(t *testing.T, e *openEnv, s steps, theirs string) {
+				e.fillMarks("log", e.id("log"))
+				more := moreMarks(e.remote("log"), e.id("log"))
+				e.writeRemote(path.Base(more), "")
+				old := time.Now().Add(-2 * hiddenUploadAge)
+				require.NoError(t, e.ext.Chtimes(more, old, old))
+				listed, err := e.fs.getDFSConnector().ReadDir(e.dir)
+				require.NoError(t, err)
+
+				var came atomic.Bool
+				save := func() { // to its end: with a mark that holds, the other mount takes over after markWait
+					came.Store(true)
+					assert.NoError(t, addRow(theirs, "theirs\n"))
+				}
+				if byAnOlderMount {
+					s.then("read more", func(string, string) error {
+						assert.NoError(t, e.ext.Remove(more))
+						save()
+						return nil
+					})
+				} else {
+					s.then("rename", func(string, string) error {
+						e.fs.removeLeft(e.dir, listed, hiddenUploadChecks)
+						now, err := e.fs.getDFSConnector().ReadDir(e.dir)
+						assert.NoError(t, err)
+						e.fs.removeLeft(e.dir, now, hiddenUploadChecks)
+						save()
+						return nil
+					})
+				}
+				require.NoError(t, addRow(e.local("log"), "ours\n"))
+				require.True(t, came.Load())
+				assert.ElementsMatch(t, []string{"ours", "theirs"}, e.rows("log")[1:])
+				assert.Empty(t, e.conflictFiles("log"))
+			})
+		})
+	}
+}
+
+// Neither the log nor the hidden file has a place left. The save goes to a conflict file and says so.
+func TestASaveWithNoPlaceForItsMark(t *testing.T) {
+	withOpenEnv(t, func(t *testing.T, e *openEnv) {
+		e.writeRemote("log", "old\n")
+		e.fillMarks("log", e.id("log"))
+		more := path.Base(moreMarks(e.remote("log"), e.id("log")))
+		e.writeRemote(more, "")
+		e.fillMarks(more, e.id("log"))
+		assert.ErrorIs(t, addRow(e.local("log"), "ours\n"), syscall.ESTALE)
+		assert.Equal(t, "old\n", e.readRemote("log"))
+		made := e.conflictFiles("log")
+		require.Len(t, made, 1)
+		assert.Equal(t, "old\nours\n", e.readRemote(made[0]))
+	})
+}
+
+// A save has lost its turn, so it marks first. Its uploads take longer than others wait, so another mount takes each
+// one over whose mark stands while it runs. It ends all the same, or fails and is tried again. The next one uploads
+// first, and lands.
+func TestASaveWithSlowUploadsLands(t *testing.T) {
+	setForTest(t, &mountAttempts, 3)
+	for _, fails := range []bool{false, true} {
+		t.Run(fmt.Sprintf("the upload fails=%v", fails), func(t *testing.T) {
+			withOpenEnv(t, func(t *testing.T, e *openEnv) {
+				e.writeRemote("log", "old\n")
+				saves := &cutSaves{}
+				e.swapConnector(func(real HdfsAccessor) HdfsAccessor { saves.HdfsAccessor = real; return saves })
+				s := e.steps()
+				s.then("mark", func(string, string) error { e.appendExternal("log", "theirs\n"); return nil })
+				var taken atomic.Int32
+				cut := func(at string) error {
+					for j := 0; at == "write" && j < maxMarks && taken.Load() < 5; j++ {
+						there, err := saves.HdfsAccessor.Mark(e.remote("log"), j)
+						if assert.NoError(t, err); there == "" {
+							break
+						}
+						h := parseMark(there).hidden
+						if e.ext.Rename(h, tombOf(h)) == nil {
+							taken.Add(1)
+							if fails {
+								return syscall.EPROTO // of a datanode: the connection to the namenode stays
+							}
+						}
+					}
+					return nil
+				}
+				saves.cut.Store(&cut)
+				require.NoError(t, addRow(e.local("log"), "ours\n"))
+				assert.EqualValues(t, 1, taken.Load())
+				assert.Equal(t, "old\ntheirs\nours\n", e.readRemote("log"))
+				assert.Empty(t, e.conflictFiles("log"))
+				assert.Empty(t, e.hidden())
+			})
+		})
+	}
+}
+
+// A save has lost its turn, and the log has a new version once more before it marks: it leaves no mark there. HopsFS
+// goes away while that version is joined, and then the next save joins it.
+func TestASaveThatMarksFirstLooksBefore(t *testing.T) {
+	for _, outage := range []bool{false, true} {
+		t.Run(fmt.Sprintf("outage=%v", outage), func(t *testing.T) {
+			withOpenEnv(t, func(t *testing.T, e *openEnv) {
+				e.writeRemote("log", "old\n")
+				var armed, away atomic.Bool
+				e.swapConnector(func(real HdfsAccessor) HdfsAccessor { return awayAtJoin{real, &armed, &away} })
+				s := e.steps()
+				s.then("mark", func(string, string) error {
+					e.replaceRemote("log", "old\n1\n")
+					s.then("create", func(string, string) error {
+						e.replaceRemote("log", "old\n1\n2\n")
+						armed.Store(outage)
+						if outage { // HopsFS is back when a save begins after that
+							s.then("create", func(string, string) error { away.Store(false); return nil })
+						}
+						return nil
+					})
+					return nil
+				})
+				f := e.appender("log")
+				defer f.Close()
+				e.add(f, "ours\n")
+				err := f.Sync()
+				if outage {
+					assert.Error(t, err)
+					assert.True(t, away.Load(), "the save came to the join")
+					assert.Empty(t, e.conflictFiles("log"))
+					away.Store(false)
+					err = f.Sync()
+				}
+				require.NoError(t, err)
+				assert.Equal(t, "old\n1\n2\nours\n", e.readRemote("log"))
+				assert.Empty(t, e.conflictFiles("log"))
+				assert.Equal(t, 2, s.count("mark"), "none on the version that came between")
+			})
+		})
+	}
+}
+
+// The look after the mark has no answer. The next attempt knows its own mark and does not wait for it.
+func TestASaveDoesNotWaitForItself(t *testing.T) {
+	withOpenEnv(t, func(t *testing.T, e *openEnv) {
+		e.writeRemote("log", "old\n")
+		s := e.steps()
+		var hidden atomic.Value
+		s.then("mark", func(h, _ string) error {
+			hidden.Store(h)
+			s.then("stat", func(string, string) error { return errAway })
+			return nil
+		})
+		f := e.appender("log")
+		defer f.Close()
+		e.add(f, "ours\n")
+		start := time.Now()
+		if f.Sync() != nil {
+			require.NoError(t, f.Sync())
+		}
+		assert.Less(t, time.Since(start), markWait)
+		assert.Equal(t, "old\nours\n", e.readRemote("log"))
+		assert.GreaterOrEqual(t, s.count("mark"), 2)
+		_, err := e.ext.Stat(hidden.Load().(string))
+		assert.ErrorIs(t, err, os.ErrNotExist, "the first attempt's file")
+	})
+}
+
+// HopsFS refuses to move the hidden file of a save that hangs, as in a sticky folder. Its user cannot replace the file
+// there either, so the save goes on.
+func TestAHolderThatMayNotBeMoved(t *testing.T) {
+	setForTest(t, &markWait, time.Second)
+	withOpenEnv(t, func(t *testing.T, e *openEnv) {
+		e.writeRemote("log", "old\n")
+		s := e.steps()
+		h := e.markOf("log", 0, e.id("log"))
+		s.then("tomb", func(string, string) error { return syscall.EPERM })
+		require.NoError(t, addRow(e.local("log"), "ours\n"))
+		assert.Equal(t, 1, s.count("tomb"))
+		assert.Equal(t, "old\nours\n", e.readRemote("log"))
+		_, err := e.ext.Stat(h)
+		assert.NoError(t, err)
+	})
 }
 
 // HopsFS lets nobody set an attribute on a file of mode 0444. Its writer saves it as before, with no mark.
@@ -401,7 +667,8 @@ func TestTheCallsOfASave(t *testing.T) {
 		require.NoError(t, f.Close())
 		s.mutex.Lock()
 		defer s.mutex.Unlock()
-		assert.Equal(t, map[string]int{"mark": 2, "rename": 2}, s.calls)
+		delete(s.calls, "stat") // also of the program's own opens
+		assert.Equal(t, map[string]int{"mark": 2, "rename": 2, "create": 2}, s.calls)
 		require.Len(t, *s.hidden, 2)
 		assert.NotEqual(t, (*s.hidden)[0], (*s.hidden)[1])
 		for _, h := range *s.hidden {
@@ -441,6 +708,7 @@ func TestMountsSaveOneLog(t *testing.T) {
 				}
 				wg.Wait()
 				t.Logf("%d saves in %v, %d were told of a conflict", c.mounts*c.each, time.Since(start), told.Load())
+				assert.Empty(t, e.hidden(), "a save that lost its turn leaves nothing")
 				n, missing := map[string]int{}, 0
 				for _, row := range e.rows("log") {
 					n[row]++

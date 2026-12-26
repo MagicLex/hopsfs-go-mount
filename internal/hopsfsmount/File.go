@@ -75,7 +75,10 @@ type FileINode struct {
 	refused          span          // the bytes of it that the quota refused and that are still missing, so no save of it lands
 	edited           bool          // the local copy has had another change than an append since
 	doubt            unanswered    // the save whose rename may have run
+	marked           []string      // the hidden files that marks of ours on the version copyOf name
 	joins            int           // of the save that runs
+	joinUntil        time.Time     // of the save that runs, mayJoin
+	uploadFirst      bool          // the save that runs failed before: it does not have others wait for its upload, marksFirst
 	conflictPath     string        // where the copy went when another client had saved the file
 	conflictID       uint64        // the file that a save made there
 	trackedNode
@@ -395,7 +398,7 @@ func (file *FileINode) flushToDFS(operation string) error {
 	defer file.InvalidateMetadataCache()
 
 	op := file.FileSystem.RetryPolicy.StartOperation()
-	file.joins = 0
+	file.joins, file.joinUntil, file.uploadFirst = 0, op.Expires, false
 	asked, waits := false, int(quotaCounted/time.Second) // for room in the quota
 	for {
 		if file.unlinked.Load() { // since the attempt before
@@ -408,8 +411,16 @@ func (file *FileINode) flushToDFS(operation string) error {
 		if err != nil && file.unlinkedByNow() {
 			continue // refused as the file is gone: a reconnect would only cut the writers of other files
 		}
-		if err == errJoined || err == errTakenOver {
+		if err == errJoined {
 			continue
+		}
+		once := !file.uploadFirst
+		file.uploadFirst = err != nil
+		if err == errTakenOver {
+			if once || op.ShouldRetry("Flush() %s", err) {
+				continue
+			}
+			return syscall.EIO
 		}
 		if err == syscall.ESTALE { // the bytes are in the conflict file
 			file.isDirty = false
@@ -537,12 +548,10 @@ func (file *FileINode) flushAttempt(operation string) (err error) {
 				return err
 			}
 			file.removeHidden(hidden, nil)
-			if err = file.join(lrwfp); err == nil {
-				file.joins++
-				return errJoined
+			if err = file.joinOther(lrwfp); err == nil {
+				file.joins, err = joinsOfSmall, errJoined // the next attempt uploads first, and finds out where its copy goes
 			}
-			file.joins = joinsOfSmall // the next attempt uploads first, and finds out where its copy goes
-			return errTakenOver
+			return err
 		}
 	}
 
