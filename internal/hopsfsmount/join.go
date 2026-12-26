@@ -268,6 +268,20 @@ func (file *FileINode) onlyAddedTo() bool {
 	return true
 }
 
+// noReader reports whether a truncate to 0 takes the file from nobody here: no handle beside the one that
+// truncates can read. Caller holds fileHandleMutex.
+func (file *FileINode) noReader() bool {
+	if len(file.activeHandles) == 1 {
+		return true
+	}
+	for _, h := range file.activeHandles {
+		if !h.fileFlags.IsWriteOnly() {
+			return false
+		}
+	}
+	return true
+}
+
 // onlyAppenders: every handle that can write was opened to append. Caller holds fileHandleMutex.
 func (file *FileINode) onlyAppenders() bool {
 	for _, h := range file.activeHandles {

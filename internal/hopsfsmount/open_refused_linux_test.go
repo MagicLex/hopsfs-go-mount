@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -82,6 +83,9 @@ func TestAnOpenWhileAnotherClientSaves(t *testing.T) {
 		{"append or make", os.O_WRONLY | os.O_APPEND | os.O_CREATE},
 		{"read and append", os.O_RDWR | os.O_APPEND},
 		{"edit", os.O_RDWR},
+		{"empty", os.O_WRONLY | os.O_TRUNC},
+		{"empty or make", os.O_WRONLY | os.O_TRUNC | os.O_CREATE},
+		{"empty and read", os.O_RDWR | os.O_TRUNC},
 	} {
 		for _, step := range []int{10, -10} {
 			t.Run(fmt.Sprintf("%s step=%d", open.name, step), func(t *testing.T) {
@@ -92,6 +96,9 @@ func TestAnOpenWhileAnotherClientSaves(t *testing.T) {
 					require.NoError(t, err)
 					defer f.Close()
 					require.GreaterOrEqual(t, saves, 2, "the open met another version than the lookup")
+					if open.flags&os.O_TRUNC != 0 {
+						last = ""
+					}
 					if open.flags&os.O_WRONLY == 0 {
 						b, err := io.ReadAll(f)
 						require.NoError(t, err)
@@ -150,6 +157,77 @@ func TestManyOpensWhileAnotherClientSaves(t *testing.T) {
 		log := e.readRemote("log")
 		require.True(t, strings.HasPrefix(log, last), "the last version is there")
 		assert.ElementsMatch(t, want, strings.Split(strings.TrimSuffix(log[len(last):], "\n"), "\n"))
+		assert.Empty(t, e.conflictFiles("log"))
+	})
+}
+
+// A program here holds the log open to read when another client saves it. Within the seconds in which the mount
+// trusts what it knows of the file, another program opens the log to write, also after a listing of the folder.
+// Its open and its first write work, and they go to the other client's version.
+func TestAWriterBesideAReaderOfAnOlderVersion(t *testing.T) {
+	for _, open := range []struct {
+		name  string
+		flags int
+	}{
+		{"append", os.O_WRONLY | os.O_APPEND},
+		{"edit", os.O_RDWR},
+		{"empty", os.O_WRONLY | os.O_TRUNC},
+		{"empty and read", os.O_RDWR | os.O_TRUNC},
+	} {
+		for _, listed := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s listed=%v", open.name, listed), func(t *testing.T) {
+				eachKindOfFile(t, func(t *testing.T, e *openEnv, size int) {
+					e.writeRemote("log", strings.Repeat("o", size)+"\n")
+					reader, err := os.Open(e.local("log"))
+					require.NoError(t, err)
+					defer reader.Close()
+					theirs := strings.Repeat("t", size+10) + "\n"
+					e.replaceRemote("log", theirs)
+					if listed {
+						_, err := os.ReadDir(filepath.Dir(e.local("log")))
+						require.NoError(t, err)
+					}
+					f, err := os.OpenFile(e.local("log"), open.flags, 0)
+					require.NoError(t, err)
+					defer f.Close()
+					want := theirs + "ours\n"
+					if open.flags&os.O_TRUNC != 0 {
+						want = "ours\n"
+					}
+					if open.flags == os.O_RDWR {
+						_, err := f.Seek(0, io.SeekEnd)
+						require.NoError(t, err)
+					}
+					e.add(f, "ours\n")
+					require.NoError(t, f.Close())
+					same(t, want, e.readRemote("log"), "the log")
+					assert.Empty(t, e.conflictFiles("log"))
+				})
+			})
+		}
+	}
+}
+
+// Two programs here have the log open to add rows, and another client adds one before their first. All
+// three rows stay.
+func TestTwoAppendersOfAnOlderVersion(t *testing.T) {
+	eachKindOfFile(t, func(t *testing.T, e *openEnv, size int) {
+		theirs := strings.Repeat("o", size) + "\n"
+		e.writeRemote("log", theirs)
+		var files [2]*os.File
+		for i := range files {
+			f, err := os.OpenFile(e.local("log"), os.O_WRONLY|os.O_APPEND, 0)
+			require.NoError(t, err)
+			defer f.Close()
+			files[i] = f
+		}
+		theirs += "theirs\n"
+		e.replaceRemote("log", theirs)
+		e.add(files[0], "first\n")
+		e.add(files[1], "second\n")
+		require.NoError(t, files[0].Close())
+		require.NoError(t, files[1].Close())
+		same(t, theirs+"first\nsecond\n", e.readRemote("log"), "the log")
 		assert.Empty(t, e.conflictFiles("log"))
 	})
 }

@@ -963,7 +963,7 @@ func (file *FileINode) downloadToStaging(stagingFile *os.File, operation string,
 // a delete or a rename here in that time finds the file and marks it. Without a copy it leaves again.
 // No stat takes it out meanwhile, as that needs fileHandleMutex, which the caller holds.
 //
-// alone: the write is an append, and nobody here reads the file. It goes behind whatever has the name now.
+// alone: nobody here reads the file, and the write is an append or a truncate to 0. It takes whatever has the name now.
 func (file *FileINode) stagingForWrite(reader ReadSeekCloser, alone bool) (*os.File, error) {
 	left := file.hasLeft()
 	for {
@@ -1072,7 +1072,7 @@ func (file *FileINode) NewFileHandle(existsInDFS bool, flags fuse.OpenFlags) (*F
 		if !flags.IsReadOnly() && file.hasLeft() && !file.unlinked.Load() {
 			return nil, syscall.ESTALE // see keepName
 		}
-		if file.fileProxy != nil && file.savedByAnother() {
+		if file.fileProxy != nil && file.savedByAnother(!flags.IsReadOnly()) {
 			file.leaveFolder()
 			return nil, syscall.ESTALE // the kernel looks the name up again and gets a new node
 		}
@@ -1147,9 +1147,9 @@ func (file *FileINode) takeOpened(known uint64, opened *Attrs, held bool) {
 // attributes live. A handle that may write keeps every open on its copy, also before its first write:
 // a delete or a rename here finds the file by its node in the folder, and with two nodes its close
 // would write over what the others see. Caller holds fileHandleMutex.
-func (file *FileINode) savedByAnother() bool {
+func (file *FileINode) savedByAnother(writes bool) bool {
 	now := file.FileSystem.Clock.Now()
-	if file.unlinked.Load() || file.changedHere.Load() || !now.After(file.sharedUntil) || file.heldForWriting() {
+	if file.unlinked.Load() || file.changedHere.Load() || !writes && !now.After(file.sharedUntil) || file.heldForWriting() {
 		return false
 	}
 	held := file.held()
@@ -1250,7 +1250,8 @@ func (file *FileINode) checkReadAccess(absPath string) error {
 // changes RO file handle to RW
 // Lock order: fileHandleMutex (1) alone
 // Called from Write/Truncate which hold dataMutex (3), so order is: dataMutex (3) → fileHandleMutex (1)
-func (file *FileINode) upgradeHandleForWriting(operation string, adds bool) error {
+// adds: the write is an append. empties: it is a truncate to 0, which keeps no byte of the file.
+func (file *FileINode) upgradeHandleForWriting(operation string, adds, empties bool) error {
 	file.lockFileHandles()
 	defer file.unlockFileHandles()
 
@@ -1286,12 +1287,15 @@ func (file *FileINode) upgradeHandleForWriting(operation string, adds bool) erro
 		// the staging copy cannot be made: the file stays readable and a later
 		// write tries the switch again.
 		file.fileProxy = nil
-		stagingFile, err := file.stagingForWrite(remoteROFileProxy.hdfsReader, adds && file.onlyAddedTo())
+		stagingFile, err := file.stagingForWrite(remoteROFileProxy.hdfsReader, adds && file.onlyAddedTo() || empties && file.noReader())
 		if err == nil {
 			err = file.setLocalCopy(stagingFile)
 		}
 		if err != nil {
 			file.fileProxy = remoteROFileProxy
+			if empties && err == syscall.ESTALE {
+				file.leaveFolder() // a reader keeps its file, and the kernel's second try gets a new node
+			}
 			return err
 		}
 

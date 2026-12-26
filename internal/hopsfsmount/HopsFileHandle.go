@@ -46,7 +46,7 @@ func (fh *FileHandle) Truncate(size int64) error {
 	defer fh.File.unlockData()
 
 	// as an optimization the file is initially opened in readonly mode
-	err := fh.File.upgradeHandleForWriting(Truncate, false)
+	err := fh.File.upgradeHandleForWriting(Truncate, false, size == 0)
 	if err != nil {
 		return err
 	}
@@ -113,7 +113,7 @@ func (fh *FileHandle) Write(ctx context.Context, req *fuse.WriteRequest, resp *f
 	// failed upgrade leaves the read only proxy, whose WriteAt is fatal, so
 	// its error must go back to the caller instead of into WriteAt.
 	adds := req.FileFlags&fuse.OpenAppend != 0 && req.Flags&fuse.WriteCache == 0
-	if err := fh.File.upgradeHandleForWriting(Write, adds); err != nil {
+	if err := fh.File.upgradeHandleForWriting(Write, adds, false); err != nil {
 		logger.Error("Failed to upgrade file handle for writing", fh.logInfo(logger.Fields{Operation: Write, Error: err}))
 		return err
 	}
