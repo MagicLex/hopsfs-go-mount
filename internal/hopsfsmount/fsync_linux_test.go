@@ -715,3 +715,55 @@ func TestReadersBesideASyncWriter(t *testing.T) {
 		done.Wait()
 	})
 }
+
+// A program that writes with O_DSYNC has pages of the file, and a second one of its pod writes through a plain open,
+// which goes past them on a mount without the page cache. The first one reads what the second one wrote, behind its
+// own rows and over them, and its next save has the rows of both.
+func TestAPlainWriterBesideASyncWriter(t *testing.T) {
+	bin := buildMountBinary(t)
+	withOpenEnv(t, func(t *testing.T, e *openEnv) {
+		pod := startMountProcess(t, bin, e.dir, nil, "-delaySyncUntilClose=false", "-fsyncPace=0", "-enablePageCache=false")
+		for name, before := range map[string]string{"new": "", "small": "old\n", "large": strings.Repeat("o", 300<<10) + "\n"} {
+			t.Run(name, func(t *testing.T) {
+				if before != "" {
+					e.writeRemote(name, before)
+				}
+				log := path.Join(pod.dir, name)
+				a, err := os.OpenFile(log, os.O_RDWR|os.O_APPEND|os.O_CREATE|unix.O_DSYNC, 0644)
+				require.NoError(t, err)
+				defer a.Close()
+				b, err := os.OpenFile(log, os.O_RDWR, 0)
+				require.NoError(t, err)
+				defer b.Close()
+				want := before
+				sees := func(who string, h *os.File, when string) {
+					got, err := io.ReadAll(io.NewSectionReader(h, 0, int64(len(want))+1))
+					require.NoError(t, err, when)
+					same(t, want, string(got), who+" "+when)
+				}
+				for i := range 5 {
+					row := fmt.Sprintf("a%d\n", i)
+					_, err = a.WriteString(row)
+					require.NoError(t, err)
+					want += row
+					same(t, want, e.readRemote(name), "on HopsFS")
+					sees("the O_DSYNC writer", a, "after its own row")
+					row = fmt.Sprintf("b%d, %s\n", i, strings.Repeat("b", 3000))
+					_, err = b.WriteAt([]byte(row), int64(len(want)))
+					require.NoError(t, err)
+					want += row
+					sees("the O_DSYNC writer", a, "after a plain row behind its own")
+					_, err = b.WriteAt([]byte{'A' + byte(i)}, 0)
+					require.NoError(t, err)
+					want = string('A'+rune(i)) + want[1:]
+					sees("the O_DSYNC writer", a, "after a plain write over its first byte")
+					sees("the plain writer", b, "after its own writes")
+				}
+				_, err = a.WriteString("last\n")
+				require.NoError(t, err)
+				want += "last\n"
+				same(t, want, e.readRemote(name), "on HopsFS at the end")
+			})
+		}
+	})
+}
