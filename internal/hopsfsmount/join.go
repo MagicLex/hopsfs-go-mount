@@ -257,6 +257,17 @@ func (file *FileINode) join(lrwfp *LocalRWFileProxy) error {
 	return nil
 }
 
+// onlyAddedTo reports whether no program here reads the file, and those that write it only add to its end.
+// Caller holds fileHandleMutex.
+func (file *FileINode) onlyAddedTo() bool {
+	for _, h := range file.activeHandles {
+		if !h.fileFlags.IsWriteOnly() || h.fileFlags&fuse.OpenAppend == 0 {
+			return false
+		}
+	}
+	return true
+}
+
 // onlyAppenders: every handle that can write was opened to append. Caller holds fileHandleMutex.
 func (file *FileINode) onlyAppenders() bool {
 	for _, h := range file.activeHandles {

@@ -273,9 +273,8 @@ func TestAFirstWriteCopiesTheFileThatIsOpen(t *testing.T) {
 	}
 }
 
-// Another client saves over the file between the kernel's lookup and the open. One that only reads
-// takes the new file. An open for writing needs the new file's size in the kernel, so it has to look
-// the name up again.
+// Another client saves over the file between the kernel's lookup and the open. The program gets the new file,
+// whether it reads or writes.
 func TestAnOpenThatFindsAnotherFile(t *testing.T) {
 	for _, cached := range []bool{false, true} {
 		for _, pageCache := range []bool{false, true} {
@@ -303,26 +302,16 @@ func openAnother(e *nodeEnv, size int, cached bool, flags fuse.OpenFlags) {
 	file := e.lookup("f")
 	e.put("f", saved)
 	h, err := e.open(file, flags)
-	if flags.IsReadOnly() {
-		require.NoError(t, err)
-		same(t, saved, e.read(h, size+2), "the program reads")
-		assert.EqualValues(t, size+1, file.attrs().Size)
-		_, err = e.open(file, fuse.OpenReadWrite)
-		require.Equal(t, syscall.ESTALE, err, "a writer beside it does not share the file")
-		e.close(h)
-		_, err = e.open(file, fuse.OpenReadWrite)
-		require.Equal(t, syscall.ESTALE, err, "nor one after it: the kernel has not asked for the size")
-	} else {
-		require.Equal(t, syscall.ESTALE, err)
-	}
-	again := e.lookup("f")
-	assert.False(t, again == file, "a node of its own for the new file")
-	h, err = e.open(again, flags)
 	require.NoError(t, err)
 	same(t, saved, e.read(h, size+2), "the program reads")
-	assert.EqualValues(t, size+1, again.attrs().Size)
+	assert.EqualValues(t, size+1, file.attrs().Size)
+	beside, err := e.open(file, fuse.OpenReadWrite)
+	require.NoError(t, err, "a writer beside it shares the file")
+	require.NoError(t, e.write(beside, "new"))
+	same(t, "new"+saved[3:], e.read(h, size+2), "the program reads after the write")
+	e.close(beside)
 	e.close(h)
-	same(t, saved, e.onHopsFS("f"), "f on HopsFS")
+	same(t, "new"+saved[3:], e.onHopsFS("f"), "f on HopsFS")
 }
 
 // A save by rename through this mount: the kernel asks for the open file's size when HopsFS has the new

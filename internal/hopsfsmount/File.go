@@ -56,7 +56,6 @@ type FileINode struct {
 	fileMutex        sync.Mutex    // serializes Open, Attr and metadata Setattr requests
 	fileProxy        FileProxy     // file proxy. Could be LocalRWFileProxy or RemoteFileProxy
 	fileHandleMutex  sync.Mutex    // mutex for activeHandles slice and fileProxy lifecycle
-	newToKernel      atomic.Bool   // an open took another client's file, and the kernel has not asked for its size since
 	dataMutex        sync.Mutex    // mutex for all I/O operations (read/write/truncate/flush) and isDirty flag
 	nameMutex        sync.Mutex    // held while this mount deletes the file, renames it or renames another one over it, while an upload makes its hidden file or gives it the name, and while a change of mode or owner goes to the name
 	isDirty          bool          // tracks if file has unflushed writes (protected by dataMutex)
@@ -152,7 +151,6 @@ func (file *FileINode) Attr(ctx context.Context, a *fuse.Attr) error {
 	if local {
 		attrs := file.attrs()
 		file.toldSize.Store(attrs.Size)
-		file.newToKernel.Store(false)
 		return attrs.ConvertAttrToFuse(a)
 	}
 
@@ -177,7 +175,6 @@ func (file *FileINode) Attr(ctx context.Context, a *fuse.Attr) error {
 	}
 	attrs := file.attrs()
 	file.toldSize.Store(attrs.Size)
-	file.newToKernel.Store(false)
 	return attrs.ConvertAttrToFuse(a)
 }
 
@@ -965,6 +962,8 @@ func (file *FileINode) downloadToStaging(stagingFile *os.File, operation string,
 // A file that left its folder is back in it before HopsFS is asked for the name, and through the copy:
 // a delete or a rename here in that time finds the file and marks it. Without a copy it leaves again.
 // No stat takes it out meanwhile, as that needs fileHandleMutex, which the caller holds.
+//
+// alone: the write is an append, and nobody here reads the file. It goes behind whatever has the name now.
 func (file *FileINode) stagingForWrite(reader ReadSeekCloser, alone bool) (*os.File, error) {
 	left := file.hasLeft()
 	for {
@@ -1070,9 +1069,8 @@ func (file *FileINode) NewFileHandle(existsInDFS bool, flags fuse.OpenFlags) (*F
 		logger.Info("Opened file, RW handle", fh.logInfo(logger.Fields{Operation: operation, Flags: fh.fileFlags}))
 	} else {
 		readable := !flags.IsWriteOnly()
-		if !flags.IsReadOnly() && (file.newToKernel.Load() || file.hasLeft() && !file.unlinked.Load()) {
-			file.leaveFolder()
-			return nil, syscall.ESTALE // see takeOpened and keepName
+		if !flags.IsReadOnly() && file.hasLeft() && !file.unlinked.Load() {
+			return nil, syscall.ESTALE // see keepName
 		}
 		if file.fileProxy != nil && file.savedByAnother() {
 			file.leaveFolder()
@@ -1095,10 +1093,7 @@ func (file *FileINode) NewFileHandle(existsInDFS bool, flags fuse.OpenFlags) (*F
 					return nil, err
 				}
 				if localFile != nil {
-					if err := file.takeOpened(flags, known, file.loadedBase, false); err != nil {
-						localFile.Close()
-						return nil, err
-					}
+					file.takeOpened(known, file.loadedBase, false)
 					if err := file.setLocalCopy(localFile); err != nil {
 						localFile.Close()
 						return nil, err
@@ -1117,10 +1112,7 @@ func (file *FileINode) NewFileHandle(existsInDFS bool, flags fuse.OpenFlags) (*F
 					return nil, err
 				}
 				opened := statusOf(reader)
-				if err := file.takeOpened(flags, known, &opened, true); err != nil {
-					reader.Close()
-					return nil, err
-				}
+				file.takeOpened(known, &opened, true)
 				fh.File.fileProxy = &RemoteROFileProxy{hdfsReader: reader, file: file}
 				logger.Info("Opened file, RO handle", fh.logInfo(logger.Fields{Operation: operation, Flags: fh.fileFlags}))
 			}
@@ -1137,26 +1129,17 @@ func (file *FileINode) NewFileHandle(existsInDFS bool, flags fuse.OpenFlags) (*F
 	return fh, nil
 }
 
-// takeOpened decides on what an open found under the name. known is the id of the file that the
-// kernel looked up, opened what HopsFS said of the one that was opened: another client may have saved
-// over it in between. A handle that only reads takes the file that is there now, and Open tells the
-// kernel its size. One that writes would append at the old end before the kernel asks for that size,
-// so ESTALE has the kernel look the name up again, and that needs a new node. held: a reader keeps the
-// file, since there is no local copy. Caller holds fileHandleMutex.
-func (file *FileINode) takeOpened(flags fuse.OpenFlags, known uint64, opened *Attrs, held bool) error {
+// takeOpened has the node stand for the file that an open found under the name. known is the id of the
+// file that the kernel looked up, opened what HopsFS said of the one that was opened: another client may
+// have saved over it in between. Open tells the kernel the new size. An append that comes before the kernel
+// asks for it goes to the end of the file all the same (Write). An ESTALE here would have the kernel look
+// the name up once more, and the second one in a row reaches the program. held: a reader keeps the file,
+// since there is no local copy. Caller holds fileHandleMutex.
+func (file *FileINode) takeOpened(known uint64, opened *Attrs, held bool) {
 	if opened == nil || opened.FileID == 0 {
-		return nil
+		return
 	}
-	err := sameFile(known, opened.FileID)
-	if err != nil && !flags.IsReadOnly() {
-		file.leaveFolder()
-		return err
-	}
-	file.opened(opened, err != nil, held)
-	if err != nil {
-		file.newToKernel.Store(true)
-	}
-	return nil
+	file.opened(opened, sameFile(known, opened.FileID) != nil, held)
 }
 
 // savedByAnother reports whether another client has saved or deleted the file whose copy its open
@@ -1267,7 +1250,7 @@ func (file *FileINode) checkReadAccess(absPath string) error {
 // changes RO file handle to RW
 // Lock order: fileHandleMutex (1) alone
 // Called from Write/Truncate which hold dataMutex (3), so order is: dataMutex (3) → fileHandleMutex (1)
-func (file *FileINode) upgradeHandleForWriting(me *FileHandle, operation string, adds bool) error {
+func (file *FileINode) upgradeHandleForWriting(operation string, adds bool) error {
 	file.lockFileHandles()
 	defer file.unlockFileHandles()
 
@@ -1303,7 +1286,7 @@ func (file *FileINode) upgradeHandleForWriting(me *FileHandle, operation string,
 		// the staging copy cannot be made: the file stays readable and a later
 		// write tries the switch again.
 		file.fileProxy = nil
-		stagingFile, err := file.stagingForWrite(remoteROFileProxy.hdfsReader, adds && len(file.activeHandles) == 1 && me.fileFlags.IsWriteOnly())
+		stagingFile, err := file.stagingForWrite(remoteROFileProxy.hdfsReader, adds && file.onlyAddedTo())
 		if err == nil {
 			err = file.setLocalCopy(stagingFile)
 		}
