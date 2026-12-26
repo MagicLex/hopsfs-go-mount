@@ -34,11 +34,15 @@ import (
 // all before it.
 //
 // Anybody who may write the file can set such an attribute, so what it says is not believed: only a hidden file in
-// the folder of the name is ever moved.
+// the folder of the name is ever moved. When that one belongs to a save of another file, the save starts again.
 //
 // These are not held up by a mark, and look and rename as before: an older mount, hdfs, the REST API, a mount whose
 // user may write the folder and not the file, and a save that does not know the version its copy is of. Two mounts
 // can also miss each other when somebody takes another attribute off a file that has all its places in use.
+//
+// The hidden file with the further places goes when a listing finds it old. A save asks whether it is still the one
+// whose places it has read, and right before the rename whether its mark still stands there. So a listing would have
+// to delete it after that, and another mount make its whole save, before the rename.
 
 const (
 	markKey  = "user.hopsfs-save."
@@ -112,6 +116,11 @@ func (file *FileINode) markVersion(h *hiddenUpload, j int) (holder string, next 
 		if j >= maxMarks {
 			on, k = more, j-maxMarks
 		}
+		if on == more && k == 0 {
+			if h.moreID, err = file.idOf(more); err != nil {
+				return "", 0, err
+			}
+		}
 		err := connector().SetMark(on, k, ours.String())
 		if err == syscall.EEXIST {
 			var there string
@@ -126,6 +135,14 @@ func (file *FileINode) markVersion(h *hiddenUpload, j int) (holder string, next 
 		}
 		if err == nil && on == more { // a listing deletes an old one
 			err = connector().Chtimes(more, file.FileSystem.Clock.Now())
+		}
+		if err == nil && on == more && k > 0 {
+			if id, statErr := file.idOf(more); statErr != nil {
+				return "", 0, statErr
+			} else if id != h.moreID { // made anew since: its places before this one were not read
+				j = maxMarks - 1
+				continue
+			}
 		}
 		switch {
 		case err == nil:
@@ -144,7 +161,7 @@ func (file *FileINode) markVersion(h *hiddenUpload, j int) (holder string, next 
 			if err != nil && err != syscall.EEXIST {
 				return "", 0, err
 			}
-			j--
+			j = maxMarks - 1
 		case err == syscall.ENOSPC: // other attributes of the file take places too
 			j += maxMarks - k - 1
 		case err == syscall.EPERM:
@@ -163,7 +180,16 @@ func moreMarks(name string, id uint64) string {
 	return hiddenBeside(name, fmt.Sprintf("marks of %d", id))
 }
 
-// markLost: the mark of h does not hold others back any more, since a listing of an older mount has deleted moreMarks.
+// idOf is the id of the file p, 0 when there is none.
+func (file *FileINode) idOf(p string) (uint64, error) {
+	a, err := file.FileSystem.getDFSConnector().Stat(p)
+	if err == syscall.ENOENT {
+		return 0, nil
+	}
+	return a.FileID, err
+}
+
+// markLost: the mark of h does not hold others back any more, since a listing has deleted moreMarks.
 func (file *FileINode) markLost(h *hiddenUpload) (bool, error) {
 	if h.more == "" {
 		return false, nil
@@ -248,12 +274,28 @@ func (file *FileINode) waitForHolder(hidden string) error {
 		time.Sleep(pause)
 		waited += pause
 	}
-	// EPERM: a sticky folder, and the hidden file is of another user. Then that user cannot replace this file either.
-	if err := connector().Rename2(hidden, tombOf(hidden), hdfs.RENAME_OPTION_NONE); err != nil && err != syscall.ENOENT && err != syscall.EPERM {
+	if err := connector().Rename2(hidden, tombOf(hidden), hdfs.RENAME_OPTION_NONE); err != nil && err != syscall.ENOENT &&
+		(err != syscall.EPERM || file.ownerMayReplace(hidden)) {
 		return err
 	}
 	logger.Warn("Took over from another mount's save of this file that did not end", file.logInfo(logger.Fields{Operation: Flush, From: hidden}))
 	return nil
+}
+
+// ownerMayReplace: in a sticky folder a hidden file of another user stays where it is. It holds nobody up when its owner
+// owns neither the folder nor the saved file, since HopsFS lets such a user replace neither.
+func (file *FileINode) ownerMayReplace(hidden string) bool {
+	connector, name := file.FileSystem.getDFSConnector, file.AbsolutePath()
+	h, err := connector().Stat(hidden)
+	if err != nil {
+		return true
+	}
+	for _, p := range []string{path.Dir(name), name} {
+		if a, err := connector().Stat(p); err != nil || a.DFSUserName == h.DFSUserName {
+			return true
+		}
+	}
+	return false
 }
 
 // unanswered is a save whose rename may have run, or may still run. hidden "": there is none.

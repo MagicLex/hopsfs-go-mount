@@ -67,6 +67,7 @@ type hiddenUpload struct {
 	marked mark   // on the version that it replaces; empty: none
 	more   string // the hidden file that has the mark, moreMarks; "": the replaced file itself
 	place  int    // of the mark there
+	moreID uint64 // of the file moreMarks whose places this save reads
 }
 
 // modeAndOwner is what a program here changed: a nil or empty one was left alone.

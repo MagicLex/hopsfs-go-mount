@@ -30,7 +30,11 @@ type steps struct {
 	calls  map[string]int
 	hidden *[]string // that were renamed over the name
 	before map[string]func(hidden, name string) error
+	owner  *atomic.Pointer[owned]
 }
+
+// owned is a hidden file whose status names another owner, since the test has one user. owner "": the true one.
+type owned struct{ hidden, owner string }
 
 func (s steps) at(call, hidden, name string) error {
 	s.mutex.Lock()
@@ -64,7 +68,17 @@ func (s steps) Stat(p string) (Attrs, error) {
 	if err := s.at("stat", "", p); err != nil {
 		return Attrs{}, err
 	}
-	return s.HdfsAccessor.Stat(p)
+	a, err := s.HdfsAccessor.Stat(p)
+	if o := s.owner.Load(); o != nil && o.hidden == p && o.owner != "" {
+		a.DFSUserName = o.owner
+	}
+	return a, err
+}
+
+func (s steps) Chtimes(p string, mtime time.Time) error {
+	err := s.HdfsAccessor.Chtimes(p, mtime)
+	s.at("touch", "", p)
+	return err
 }
 
 func (s steps) Rename2(from, to string, options hdfs.RenameOptions) error {
@@ -105,7 +119,7 @@ func (s steps) count(call string) int {
 }
 
 func (e *openEnv) steps() steps {
-	s := steps{mutex: &sync.Mutex{}, calls: map[string]int{}, hidden: &[]string{}, before: map[string]func(string, string) error{}}
+	s := steps{mutex: &sync.Mutex{}, calls: map[string]int{}, hidden: &[]string{}, before: map[string]func(string, string) error{}, owner: &atomic.Pointer[owned]{}}
 	e.swapConnector(func(real HdfsAccessor) HdfsAccessor { s.HdfsAccessor = real; return s })
 	return s
 }
@@ -468,6 +482,75 @@ func TestAListingBesideAMarkInTheHiddenFile(t *testing.T) {
 	}
 }
 
+// anotherSaver makes the hidden file with the further places anew, with the mark of a save that has looked already and
+// is about to rename. late is that rename.
+func (e *openEnv) anotherSaver(more string, id uint64) (late func() error) {
+	h := hiddenBeside(e.remote("log"), "another save")
+	e.ext.Remove(more)
+	e.writeRemote(path.Base(more), "")
+	e.writeRemote(path.Base(h), "old\ntheirs\n")
+	require.NoError(e.t, e.ext.CreateXAttr(e.remote(path.Base(more)), markKey+"0", mark{id, h}.String()))
+	return func() error { return e.ext.Rename(h, e.remote("log")) }
+}
+
+// A listing deletes the hidden file with the further places while a save reads them, and another mount makes it anew
+// and marks its first place: while this save waits for a holder there, between two places, and after its mark. This
+// save finds the other one's mark, and takes over from it.
+func TestTheHiddenFileIsMadeAnew(t *testing.T) {
+	setForTest(t, &markWait, time.Second)
+	for _, when := range []string{"in the wait", "between two places", "after the mark"} {
+		t.Run(when, func(t *testing.T) {
+			withOpenEnv(t, func(t *testing.T, e *openEnv) {
+				e.writeRemote("log", "old\n")
+				id, more := e.id("log"), moreMarks(e.remote("log"), e.id("log"))
+				e.fillMarks("log", id)
+				e.writeRemote(path.Base(more), "")
+				first := hiddenBeside(e.remote("log"), "the first one there")
+				if when != "after the mark" {
+					require.NoError(e.t, e.ext.CreateXAttr(e.remote(path.Base(more)), markKey+"0", mark{id, first}.String()))
+				}
+				s := e.steps()
+				var late atomic.Pointer[func() error]
+				anew := func(string, string) error { fn := e.anotherSaver(more, id); late.Store(&fn); return nil }
+				switch when {
+				case "in the wait": // the first one is a mount that hangs
+					e.writeRemote(path.Base(first), "old\nnever\n")
+					s.then("tomb", anew)
+				case "between two places": // the first one's hidden file is gone
+					s.then("read more", func(string, string) error { s.then("mark", anew); return nil })
+				case "after the mark":
+					s.then("touch", func(string, string) error { s.then("stat", anew); return nil })
+				}
+				require.NoError(t, addRow(e.local("log"), "ours\n"))
+				require.NotNil(t, late.Load())
+				assert.Error(t, (*late.Load())(), "the other save was taken over")
+				assert.Equal(t, "old\nours\n", e.readRemote("log"))
+				assert.Empty(t, e.conflictFiles("log"))
+			})
+		})
+	}
+}
+
+// A mark names the running upload of another file in the folder. That one is moved away once, and lands all the same.
+func TestAMarkThatNamesAnotherFilesUpload(t *testing.T) {
+	setForTest(t, &markWait, time.Second)
+	withOpenEnv(t, func(t *testing.T, e *openEnv) {
+		e.writeRemote("log", "old\n")
+		e.writeRemote("table.csv", "a\n")
+		s := e.steps()
+		var once atomic.Bool
+		s.then("rename", func(h, _ string) error {
+			once.Store(true)
+			require.NoError(e.t, e.ext.CreateXAttr(e.remote("log"), markKey+"0", mark{e.id("log"), h}.String()))
+			return addRow(e.local("log"), "ours\n")
+		})
+		require.NoError(t, addRow(e.local("table.csv"), "b\n"))
+		assert.True(t, once.Load())
+		assert.Equal(t, "a\nb\n", e.readRemote("table.csv"))
+		assert.Equal(t, "old\nours\n", e.readRemote("log"))
+	})
+}
+
 // Neither the log nor the hidden file has a place left. The save goes to a conflict file and says so.
 func TestASaveWithNoPlaceForItsMark(t *testing.T) {
 	withOpenEnv(t, func(t *testing.T, e *openEnv) {
@@ -593,21 +676,32 @@ func TestASaveDoesNotWaitForItself(t *testing.T) {
 	})
 }
 
-// HopsFS refuses to move the hidden file of a save that hangs, as in a sticky folder. Its user cannot replace the file
-// there either, so the save goes on.
+// HopsFS refuses to move the hidden file of a save that hangs, as in a sticky folder. A user who owns neither the folder
+// nor the log cannot replace it either, so the save goes on. The owner of one of them can, so it fails as before.
 func TestAHolderThatMayNotBeMoved(t *testing.T) {
 	setForTest(t, &markWait, time.Second)
-	withOpenEnv(t, func(t *testing.T, e *openEnv) {
-		e.writeRemote("log", "old\n")
-		s := e.steps()
-		h := e.markOf("log", 0, e.id("log"))
-		s.then("tomb", func(string, string) error { return syscall.EPERM })
-		require.NoError(t, addRow(e.local("log"), "ours\n"))
-		assert.Equal(t, 1, s.count("tomb"))
-		assert.Equal(t, "old\nours\n", e.readRemote("log"))
-		_, err := e.ext.Stat(h)
-		assert.NoError(t, err)
-	})
+	for _, owner := range []string{"", "somebody else"} {
+		t.Run(fmt.Sprintf("owned by %q", owner), func(t *testing.T) {
+			withOpenEnv(t, func(t *testing.T, e *openEnv) {
+				e.writeRemote("log", "old\n")
+				s := e.steps()
+				h := e.markOf("log", 0, e.id("log"))
+				s.owner.Store(&owned{h, owner})
+				s.then("tomb", func(string, string) error { return syscall.EPERM })
+				f := e.appender("log")
+				e.add(f, "ours\n")
+				if owner == "" {
+					assert.ErrorIs(t, f.Sync(), syscall.EPERM)
+					assert.Equal(t, "old\n", e.readRemote("log"))
+					require.NoError(t, e.ext.Remove(h))
+				}
+				require.NoError(t, f.Sync())
+				require.NoError(t, f.Close())
+				assert.Equal(t, 1, s.count("tomb"))
+				assert.Equal(t, "old\nours\n", e.readRemote("log"))
+			})
+		})
+	}
 }
 
 // HopsFS lets nobody set an attribute on a file of mode 0444. Its writer saves it as before, with no mark.
