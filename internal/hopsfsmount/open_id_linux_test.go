@@ -191,9 +191,8 @@ func TestAFirstWriteCopiesTheFileThatIsOpen(t *testing.T) {
 	}
 }
 
-// Another client saves over the file between the kernel's lookup and the open. An open for writing,
-// or one that reads through the page cache, needs the new file's size in the kernel, so it has to
-// look the name up again. One that reads past the page cache takes the new file.
+// Another client saves over the file between the kernel's lookup and the open. The program gets the new file,
+// whether it reads or writes. With the page cache it needs a node of its own.
 func TestAnOpenThatFindsAnotherFile(t *testing.T) {
 	for _, cached := range []bool{false, true} {
 		for _, pageCache := range []bool{false, true} {
@@ -221,24 +220,23 @@ func openAnother(e *nodeEnv, size int, cached bool, flags fuse.OpenFlags) {
 	file := e.lookup("f")
 	e.put("f", saved)
 	h, err := e.open(file, flags)
-	if flags.IsReadOnly() && !EnablePageCache {
-		require.NoError(t, err)
-		same(t, saved, e.read(h, size+2), "the program reads")
-		assert.EqualValues(t, size+1, file.attrs().Size)
-		_, err = e.open(file, fuse.OpenReadWrite)
-		require.Equal(t, syscall.ESTALE, err, "a writer beside it does not share the file")
-		e.close(h)
-	} else {
+	if EnablePageCache {
 		require.Equal(t, syscall.ESTALE, err)
+		known := file
+		file = e.lookup("f")
+		assert.False(t, known == file, "a node of its own for the new file")
+		h, err = e.open(file, flags)
 	}
-	again := e.lookup("f")
-	assert.False(t, again == file, "a node of its own for the new file")
-	h, err = e.open(again, flags)
 	require.NoError(t, err)
 	same(t, saved, e.read(h, size+2), "the program reads")
-	assert.EqualValues(t, size+1, again.attrs().Size)
+	assert.EqualValues(t, size+1, file.attrs().Size)
+	beside, err := e.open(file, fuse.OpenReadWrite)
+	require.NoError(t, err, "a writer beside it shares the file")
+	require.NoError(t, e.write(beside, "new"))
+	same(t, "new"+saved[3:], e.read(h, size+2), "the program reads after the write")
+	e.close(beside)
 	e.close(h)
-	same(t, saved, e.onHopsFS("f"), "f on HopsFS")
+	same(t, "new"+saved[3:], e.onHopsFS("f"), "f on HopsFS")
 }
 
 // A read that failed asks where the blocks are now, by the name the file has now.
