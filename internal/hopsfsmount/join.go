@@ -13,6 +13,7 @@ import (
 	"syscall"
 
 	"bazil.org/fuse"
+	"github.com/colinmarc/hdfs/v2"
 	"hopsworks.ai/hopsfsmount/internal/hopsfsmount/logger"
 )
 
@@ -27,8 +28,16 @@ import (
 // joinMaxBytes is the largest version that is joined: the whole file is fetched for it, and saved again.
 var joinMaxBytes uint64 = 64 << 20 // a variable for the tests
 
-// joinsPerSave bounds how often one save starts again because the file changed once more meanwhile.
+// One save starts again because the file changed once more meanwhile: joinsPerSave times, and a small file up to
+// joinsOfSmall times, as long as that sends no more than joinMaxBytes. So two mounts that save one log all the
+// time both have their turns.
 const joinsPerSave = 2
+
+var joinsOfSmall = 60 // a variable for the tests
+
+func (wb *WriteBehind) mayJoin(joins int, base *Attrs) bool {
+	return joins < joinsPerSave || joins < joinsOfSmall && base != nil && uint64(joins)*base.Size < joinMaxBytes
+}
 
 // errNotJoined: a program here would find another file under its handle.
 var errNotJoined = errors.New("the file is held in a way that keeps it as it is")
@@ -176,30 +185,44 @@ func (wb *WriteBehind) inDoubt(p string) bool {
 	return ok && e.doubt != nil
 }
 
-// settleDoubt looks for the version whose rename may have run. When the path holds it, that save has
-// landed. When the path still has the base, it has not. With a third version there our rows may be in it
-// or not, so nothing is joined, and the conflict file takes ours. Caller holds file.dataMutex.
+// settleDoubt ends the doubt about the version whose rename may have run. Its hidden file is moved away first, so that
+// a rename that arrives late finds nothing. When that works, or another mount had moved it, the save has not landed.
+// When the path holds the version, it has. Else it landed and was replaced, or an older mount deleted its hidden
+// file: our rows may be in the other version or not, so nothing is joined, and the conflict file takes ours.
+// Caller holds file.dataMutex.
 func (wb *WriteBehind) settleDoubt(e *wbEntry, p string, base *Attrs) (*Attrs, error) {
-	doubt, file := e.doubt, e.file
+	doubt, file, tomb := e.doubt, e.file, tombOf(e.doubtTemp)
 	if doubt == nil {
 		return base, nil
+	}
+	moved := wb.fs.getDFSConnector().Rename2(e.doubtTemp, tomb, hdfs.RENAME_OPTION_NONE)
+	if moved != nil && moved != syscall.ENOENT {
+		return base, moved
 	}
 	current, err := wb.fs.getDFSConnector().Stat(p)
 	if err != nil && err != syscall.ENOENT {
 		return base, err
 	}
+	landed := moved != nil && err == nil && current.Inode == doubt.Inode
+	if moved != nil && !landed {
+		if _, moved = wb.fs.getDFSConnector().Stat(tomb); moved != nil && moved != syscall.ENOENT {
+			return base, moved
+		}
+	}
 	switch {
-	case err == nil && sameVersion(current, *doubt):
+	case landed:
 		base = doubt
 		file.lockFileHandles()
 		file.loadedBase = doubt
 		file.unlockFileHandles()
 		file.onHopsFS = int64(doubt.Size)
-	case err == nil && (base == nil || !sameVersion(current, *base)):
+	case moved == nil:
+		wb.removeTomb(tomb)
+	default:
 		file.edited = true
 	}
 	wb.mu.Lock()
-	e.doubt, e.base = nil, base
+	e.doubt, e.doubtTemp, e.base = nil, "", base
 	wb.mu.Unlock()
 	return base, nil
 }

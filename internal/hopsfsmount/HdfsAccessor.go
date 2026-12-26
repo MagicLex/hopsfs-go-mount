@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -41,6 +42,8 @@ type HdfsAccessor interface {
 	Rename(oldPath string, newPath string) error                          // Renames a file or directory
 	Rename2(oldPath string, newPath string,
 		options hdfs.RenameOptions) error // Renames a file or directory
+	SetMark(path string, j int, value string) error  // Sets the attribute j of a save, mark.go; EEXIST when it is there, ENOSPC when the file has no place for one more
+	Mark(path string, j int) (string, error)         // Reads the attribute j of a save; "" when the file has none
 	EnsureConnected() error                          // Ensures HDFS accessor is connected to the HDFS name node
 	Chown(path string, owner, group string) error    // Changes the owner and group of the file
 	Chmod(path string, mode os.FileMode) error       // Changes the mode of the file
@@ -634,6 +637,44 @@ func (dfs *HdfsAccessorImpl) Rename2(oldPath string, newPath string, options hdf
 
 	logger.Debug("Backend Rename2", logger.Fields{Operation: Rename2, From: oldPath, To: newPath, Duration: fmt.Sprintf("%.3fms", duration.Seconds()*1000)})
 	return unwrapAndTranslateError(err)
+}
+
+// Sets the attribute j of a save
+func (dfs *HdfsAccessorImpl) SetMark(path string, j int, value string) error {
+	dfs.lockHadoopClient()
+	defer dfs.unlockHadoopClient()
+
+	if dfs.MetadataClient == nil {
+		if err := dfs.connectMetadataClient(); err != nil {
+			return unwrapAndTranslateError(err)
+		}
+	}
+
+	err := dfs.MetadataClient.CreateXAttr(path, markKey+strconv.Itoa(j), value)
+	var remote hdfs.Error
+	if errors.As(err, &remote) && strings.Contains(remote.Message(), "Cannot add additional XAttr to inode") {
+		return syscall.ENOSPC
+	}
+	return unwrapAndTranslateError(err)
+}
+
+// Reads the attribute j of a save
+func (dfs *HdfsAccessorImpl) Mark(path string, j int) (string, error) {
+	dfs.lockHadoopClient()
+	defer dfs.unlockHadoopClient()
+
+	if dfs.MetadataClient == nil {
+		if err := dfs.connectMetadataClient(); err != nil {
+			return "", unwrapAndTranslateError(err)
+		}
+	}
+
+	key := markKey + strconv.Itoa(j)
+	values, err := dfs.MetadataClient.GetXAttrs(path, key)
+	if hdfs.IsXAttrNotFound(err) {
+		return "", nil
+	}
+	return values[key], unwrapAndTranslateError(err)
 }
 
 // Changes the mode of the file

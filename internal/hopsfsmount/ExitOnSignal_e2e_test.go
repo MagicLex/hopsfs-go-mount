@@ -63,7 +63,7 @@ func buildMountBinary(t *testing.T) string {
 
 // startMountProcess mounts srcDir with the binary, env added to this
 // process's environment.
-func startMountProcess(t *testing.T, bin string, srcDir string, env []string) *mountProcess {
+func startMountProcess(t *testing.T, bin string, srcDir string, env []string, flags ...string) *mountProcess {
 	t.Helper()
 	userName, err := testConnectionUserName()
 	if err != nil {
@@ -74,7 +74,7 @@ func startMountProcess(t *testing.T, bin string, srcDir string, env []string) *m
 		t.Fatalf("%v", err)
 	}
 	p := &mountProcess{dir: t.TempDir(), output: mountOutput(filepath.Join(t.TempDir(), "mount.log")), done: make(chan struct{})}
-	p.cmd = exec.Command(bin,
+	p.cmd = exec.Command(bin, append(flags,
 		"-logLevel", "info",
 		"-stageDir", t.TempDir(),
 		"-srcDir", srcDir,
@@ -83,7 +83,7 @@ func startMountProcess(t *testing.T, bin string, srcDir string, env []string) *m
 		"-rootCABundle", RootCABundle,
 		"-clientCertificate", ClientCertificate,
 		"-clientKey", ClientKey,
-		testNameNodeAddress(), p.dir)
+		testNameNodeAddress(), p.dir)...)
 	if env != nil {
 		p.cmd.Env = append(os.Environ(), env...)
 	}

@@ -111,6 +111,7 @@ func TestRowsOfTwoClientsBothStay(t *testing.T) {
 // The file changes again and again right before the save takes its place. Up to joinsPerSave times the
 // save starts again. After that our rows are in one conflict file, theirs in the log, and none in both.
 func TestAFileThatChangesDuringTheJoin(t *testing.T) {
+	setForTest(t, &joinsOfSmall, joinsPerSave)
 	for _, changes := range []int32{1, joinsPerSave, joinsPerSave + 1} {
 		t.Run(fmt.Sprintf("changes=%d", changes), func(t *testing.T) {
 			held(t, func(t *testing.T, e *wbEnv, size int) {

@@ -88,7 +88,7 @@ func TestAFolderWithAnUploadOfThisMountStays(t *testing.T) {
 		// A failed upload keeps its bytes here, so its folder stays, whoever left a hidden file there.
 		hook := func(stage, p string) {
 			if stage == "before-publish" && p == e.remote("d2/f.txt") {
-				e.ext.Remove(path.Join(path.Dir(p), wbTempName(path.Base(p))))
+				e.ext.Remove(e.tempOf(p))
 			}
 		}
 		wbStageHook.Store(&hook)
@@ -192,12 +192,26 @@ func TestAHiddenNameUsedAgainDuringTheDeleteStays(t *testing.T) {
 	})
 }
 
+// tempOf is the hidden file of the upload of p that runs: they begin with a hash of the name.
+func (e *wbEnv) tempOf(p string) string {
+	infos, err := e.ext.ReadDir(path.Dir(p))
+	require.NoError(e.t, err)
+	var found []string
+	for _, fi := range infos {
+		if begin := len(".hopsfs-") + 16; strings.HasPrefix(fi.Name(), wbTempName(path.Base(p), 0)[:begin]) && strings.HasSuffix(fi.Name(), "-"+WriteBehindTempTag) {
+			found = append(found, path.Join(path.Dir(p), fi.Name()))
+		}
+	}
+	require.Len(e.t, found, 1)
+	return found[0]
+}
+
 // atPublish runs fn before the first times publishes of the upload of name, with the temp's path.
 func (e *wbEnv) atPublish(name string, times int32, fn func(temp, p string)) *atomic.Int32 {
 	var ran atomic.Int32
 	hook := func(stage, p string) {
 		if stage == "before-publish" && p == e.remote(name) && ran.Add(1) <= times {
-			fn(path.Join(path.Dir(p), wbTempName(path.Base(p))), p)
+			fn(e.tempOf(p), p)
 		}
 	}
 	wbStageHook.Store(&hook)

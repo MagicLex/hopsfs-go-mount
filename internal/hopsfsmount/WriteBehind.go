@@ -81,6 +81,8 @@ type wbEntry struct {
 	conflictPath string
 	conflict     Attrs  // the version that this entry wrote there
 	doubt        *Attrs // a version whose rename to path was sent and not answered; nil: none
+	doubtTemp    string // its hidden file
+	upload       uint32 // in the name of the hidden file; 0: the next one gets a number of its own. Protected by file.dataMutex
 }
 
 // unresolved: the last upload failed or conflicted, and no later one landed.
@@ -116,12 +118,14 @@ func NewWriteBehind(fs *FileSystem) *WriteBehind {
 	return wb
 }
 
-// The hidden temp an upload of name goes to; one per path and mount, reused after a crash. It has a hash
-// of the name, since the name itself may be as long as HopsFS takes.
-func wbTempName(name string) string {
+// The hidden temp an upload of name goes to. It has a hash of the name, since the name itself may be as long as
+// HopsFS takes, and a number of the upload: a temp that a mark names (mark.go) is never written again.
+func wbTempName(name string, upload uint32) string {
 	sum := sha256.Sum256([]byte(name))
-	return fmt.Sprintf(".hopsfs-%x-%s", sum[:12], WriteBehindTempTag)
+	return fmt.Sprintf(".hopsfs-%x%08x-%s", sum[:8], upload, WriteBehindTempTag)
 }
+
+var wbUploads atomic.Uint32
 
 // Registers a file created through this mount (HopsFS does not have it until its first
 // upload), unless writes are fenced. Caller holds file.dataMutex.
@@ -552,7 +556,7 @@ func (wb *WriteBehind) publish(e *wbEntry, p string, base *Attrs, gen uint64) (A
 		if base, err = wb.settleDoubt(e, p, base); err != nil {
 			return Attrs{}, "", err
 		}
-		tuple, conflict, err := wb.publishOnce(e, p, base, gen, joins < joinsPerSave)
+		tuple, conflict, err := wb.publishOnce(e, p, base, gen, joins)
 		if err == errJoined {
 			joins++
 			write--
@@ -619,7 +623,7 @@ func (wb *WriteBehind) pathAfterMoves(e *wbEntry) (string, bool) {
 	return e.path, true
 }
 
-func (wb *WriteBehind) publishOnce(e *wbEntry, p string, base *Attrs, gen uint64, mayJoin bool) (Attrs, string, error) {
+func (wb *WriteBehind) publishOnce(e *wbEntry, p string, base *Attrs, gen uint64, joins int) (Attrs, string, error) {
 	file := e.file
 	file.lockFileHandles()
 	lrwfp, ok := file.fileProxy.(*LocalRWFileProxy)
@@ -627,16 +631,46 @@ func (wb *WriteBehind) publishOnce(e *wbEntry, p string, base *Attrs, gen uint64
 	if !ok {
 		return Attrs{}, "", fmt.Errorf("no staged copy of %s", p)
 	}
-	temp := path.Join(path.Dir(p), wbTempName(path.Base(p)))
+	if e.upload == 0 {
+		e.upload = wbUploads.Add(1)
+	}
+	temp, mayJoin, marked := path.Join(path.Dir(p), wbTempName(path.Base(p), e.upload)), wb.mayJoin(joins, base), false
+	group := file.attrs().DFSGroupName
+	// A save that has lost its turn has to fetch the other version and upload again, and the winner only has to upload.
+	// So the same mount would win each time. Such a save sets its mark before it uploads.
+	var first func() error
+	if joins > 0 && mayJoin && base != nil && base.Size <= firstMarkBytes {
+		first = func() (err error) {
+			e.upload = 0
+			if marked, err = wb.markVersion(p, group, *base, temp); err == nil {
+				err = wb.stillThere(p, *base)
+			}
+			return err
+		}
+	}
 	logger.Info("Write-behind upload", logger.Fields{Operation: Flush, Path: p, To: temp})
 
 	var tuple Attrs
 	op := wb.fs.RetryPolicy.StartOperation()
 	for {
 		var err error
-		tuple, err = wb.writeTemp(file, lrwfp, temp, p)
+		tuple, err = wb.writeTemp(file, lrwfp, temp, p, first)
 		if err == nil {
 			break
+		}
+		if err == errOtherVersion { // of first: the temp is empty
+			if rmErr := wb.fs.getDFSConnector().Remove(temp); rmErr != nil && rmErr != syscall.ENOENT {
+				logger.Warn("A hidden file stays", logger.Fields{Operation: Flush, Path: temp, Error: rmErr})
+			}
+			if _, err := file.join(p, lrwfp); err == nil {
+				return Attrs{}, "", errJoined
+			} else if hopsFSAway(err) {
+				return Attrs{}, "", err
+			}
+			first, joins, mayJoin = nil, joinsOfSmall, false // it cannot be joined: the upload finds out where it goes
+			e.upload = wbUploads.Add(1)
+			temp = path.Join(path.Dir(p), wbTempName(path.Base(p), e.upload))
+			continue
 		}
 		wb.mu.Lock()
 		moved := e.path != p || err == syscall.ENOENT && wb.onTheMove(p)
@@ -680,15 +714,41 @@ func (wb *WriteBehind) publishOnce(e *wbEntry, p string, base *Attrs, gen uint64
 		if err == syscall.ENOENT || !sameVersion(current, *base) {
 			return wb.joinOrConflict(e, p, temp, tuple, gen, mayJoin && err == nil, lrwfp)
 		}
-		if inDoubt, err := wb.renameTemp(temp, p, tuple, hdfs.RENAME_OPTION_NONE); err != nil {
-			wb.doubts(e, tuple, inDoubt)
-			return Attrs{}, "", err
+		if !marked {
+			e.upload = 0 // from here on a mark can name this temp
+			if marked, err = wb.markVersion(p, group, *base, temp); err == nil {
+				err = wb.stillThere(p, *base)
+			}
+			if err == errOtherVersion {
+				return wb.joinOrConflict(e, p, temp, tuple, gen, mayJoin, lrwfp)
+			} else if err != nil {
+				return Attrs{}, "", err
+			}
 		}
-		return tuple, "", nil
+		wbStage("before-rename", p)
+		switch err := wb.fs.getDFSConnector().Rename2(temp, p, hdfs.RENAME_OPTION_NONE); {
+		case err == nil:
+			return tuple, "", nil
+		case err == syscall.ENOENT: // another mount took over, or a rename here took the folder along
+			if marked {
+				wb.removeTomb(tombOf(temp))
+			}
+			return Attrs{}, "", errTempGone
+		case !maybeRan(err):
+			return Attrs{}, "", err
+		default:
+			wb.doubts(e, tuple, temp, true)
+			if settled, settleErr := wb.settleDoubt(e, p, base); settleErr != nil {
+				return Attrs{}, "", err // the next upload finds out
+			} else if settled.Inode == tuple.Inode {
+				return tuple, "", nil
+			}
+			return Attrs{}, "", errTempGone
+		}
 	}
 
 	if inDoubt, err := wb.renameTemp(temp, p, tuple, hdfs.RENAME_NOREPLACE); err != nil {
-		wb.doubts(e, tuple, inDoubt)
+		wb.doubts(e, tuple, temp, inDoubt)
 		if err == syscall.EEXIST && !inDoubt {
 			return wb.joinOrConflict(e, p, temp, tuple, gen, mayJoin, lrwfp)
 		}
@@ -698,13 +758,13 @@ func (wb *WriteBehind) publishOnce(e *wbEntry, p string, base *Attrs, gen uint64
 }
 
 // doubts remembers a version of which nobody knows whether its rename ran.
-func (wb *WriteBehind) doubts(e *wbEntry, tuple Attrs, inDoubt bool) {
+func (wb *WriteBehind) doubts(e *wbEntry, tuple Attrs, temp string, inDoubt bool) {
 	if !inDoubt {
 		return
 	}
 	wb.mu.Lock()
 	defer wb.mu.Unlock()
-	e.doubt = &tuple
+	e.doubt, e.doubtTemp, e.upload = &tuple, temp, 0
 }
 
 // joinOrConflict: another client saved the file. Rows added here go behind that version, and the save
@@ -775,11 +835,18 @@ func (wb *WriteBehind) toConflict(e *wbEntry, p, temp string, tuple Attrs, gen u
 	return tuple, conflict, nil
 }
 
-func (wb *WriteBehind) writeTemp(file *FileINode, lrwfp *LocalRWFileProxy, temp, p string) (Attrs, error) {
+// writeTemp uploads the staged content to temp. first, when there is one, runs once the temp is there and before its bytes.
+func (wb *WriteBehind) writeTemp(file *FileINode, lrwfp *LocalRWFileProxy, temp, p string, first func() error) (Attrs, error) {
 	attrs := file.attrs()
 	w, err := wb.fs.getDFSConnector().CreateFileWithGroup(temp, attrs.Mode, true, attrs.DFSGroupName)
 	if err != nil {
 		return Attrs{}, err
+	}
+	if first != nil {
+		if err := first(); err != nil {
+			w.Close()
+			return Attrs{}, err
+		}
 	}
 	stat, err := lrwfp.localFile.Stat()
 	if err != nil {

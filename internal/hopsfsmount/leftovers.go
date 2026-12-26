@@ -45,7 +45,7 @@ func wbTempTag(name string) string {
 // An upload temp of any mount: listings hide it.
 func isWBTemp(a Attrs) bool {
 	return a.Mode.IsRegular() && (wbTempTag(a.Name) != "" ||
-		strings.HasPrefix(a.Name, ".hopsfs-") && len(a.Name) == len(wbTempName("")) && strings.HasSuffix(a.Name, "-"+WriteBehindTempTag))
+		strings.HasPrefix(a.Name, ".hopsfs-") && len(a.Name) == len(wbTempName("", 0)) && strings.HasSuffix(a.Name, "-"+WriteBehindTempTag))
 }
 
 // hasVisibleChild tells from what the mount knows that the directory holds something other than upload
