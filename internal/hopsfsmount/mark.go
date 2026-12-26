@@ -213,7 +213,7 @@ func (wb *WriteBehind) markVersion(e *wbEntry, p, group string, base Attrs, hidd
 		if holder, next, set, err = wb.setMark(p, group, base, hidden, next, &moreID); err != nil || holder == "" {
 			break
 		}
-		if err = wb.waitForHolder(e, p, base, holder); err != nil {
+		if err = wb.waitForHolder(p, base, holder); err != nil {
 			return placed{}, err
 		}
 	}
@@ -234,14 +234,8 @@ func (wb *WriteBehind) stillThere(p string, base Attrs) error {
 
 // waitForHolder returns once the save that holds a mark has ended, or can no longer end: its hidden file was moved away
 // after markWait of looks that HopsFS answered.
-func (wb *WriteBehind) waitForHolder(e *wbEntry, p string, base Attrs, hidden string) error {
+func (wb *WriteBehind) waitForHolder(p string, base Attrs, hidden string) error {
 	connector := wb.fs.getDFSConnector
-	if slices.Contains(e.marked, hidden) { // of an upload of ours that has ended, with no rename in doubt
-		if err := connector().Remove(hidden); err != nil && err != syscall.ENOENT {
-			return err
-		}
-		return nil
-	}
 	for waited, pause := time.Duration(0), firstPause; ; pause = min(2*pause, mostPause) {
 		if err := wb.stillThere(p, base); err != nil {
 			return err
@@ -264,17 +258,35 @@ func (wb *WriteBehind) waitForHolder(e *wbEntry, p string, base Attrs, hidden st
 	return nil
 }
 
-// removeTemp deletes the hidden file of an upload that did not land, or its tomb when another mount took it over.
-func (wb *WriteBehind) removeTemp(temp string, marked placed) {
-	if err := wb.fs.getDFSConnector().Remove(temp); err == syscall.ENOENT && marked.hidden != "" {
-		wb.removeTomb(tombOf(temp))
-	} else if err != nil && err != syscall.ENOENT {
-		logger.Warn("The hidden file of a save that did not land stays", logger.Fields{Operation: Flush, Path: temp, Error: err})
+// dropMarked deletes the hidden files of uploads that did not land and that a mark can name: no later upload writes over
+// them. One of them may be a tomb by now, or have gone along when its folder was renamed here. What HopsFS does not
+// delete now is tried again at the next upload. Caller holds file.dataMutex.
+func (wb *WriteBehind) dropMarked(e *wbEntry) {
+	if len(e.marked) == 0 {
+		return
 	}
+	wb.mu.Lock()
+	dir := path.Dir(e.path)
+	wb.mu.Unlock()
+	e.marked = slices.DeleteFunc(e.marked, func(hidden string) bool {
+		if hidden == e.doubtTemp {
+			return false // settleDoubt looks for it
+		}
+		moved := path.Join(dir, path.Base(hidden))
+		for _, p := range []string{hidden, tombOf(hidden), moved, tombOf(moved)} {
+			if err := wb.removeTemp(p); err != syscall.ENOENT {
+				return err == nil
+			}
+		}
+		return true
+	})
 }
 
-func (wb *WriteBehind) removeTomb(tomb string) {
-	if err := wb.fs.getDFSConnector().Remove(tomb); err != nil && err != syscall.ENOENT {
-		logger.Warn("The hidden file of a save that was taken over stays", logger.Fields{Operation: Flush, To: tomb, Error: err})
+// removeTemp deletes the hidden file of an upload that did not land.
+func (wb *WriteBehind) removeTemp(temp string) error {
+	err := wb.fs.getDFSConnector().Remove(temp)
+	if err != nil && err != syscall.ENOENT {
+		logger.Warn("The hidden file of a save that did not land stays", logger.Fields{Operation: Flush, Path: temp, Error: err})
 	}
+	return err
 }

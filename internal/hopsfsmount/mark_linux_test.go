@@ -95,6 +95,15 @@ func (s steps) Chtimes(p string, mtime time.Time) error {
 	return err
 }
 
+func (s steps) Remove(p string) error {
+	if wbTempTag(path.Base(p)) != "" {
+		if err := s.at("remove", p); err != nil {
+			return err
+		}
+	}
+	return s.HdfsAccessor.Remove(p)
+}
+
 func (s steps) OpenRead(p string) (ReadSeekCloser, error) {
 	if err := s.at("open", p); err != nil {
 		return nil, err
@@ -548,6 +557,96 @@ func TestASaveDoesNotWaitForItself(t *testing.T) {
 	})
 }
 
+// A save fails after its upload. Its hidden file is as large as the log, and no later upload writes over it: it goes at
+// once, or with the next save when HopsFS does not delete it now.
+func TestAFailedSaveLeavesNoHiddenFile(t *testing.T) {
+	for _, at := range []string{"mark", "stat", "rename"} {
+		for _, then := range []string{"the delete runs", "the delete fails", "HopsFS is away"} {
+			t.Run("at the "+at+", "+then, func(t *testing.T) {
+				withOwnTag(t, func(e *wbEnv) {
+					e.writeRemote("log", "old\n")
+					s := e.steps("log")
+					fail := func(string) error {
+						switch {
+						case then == "HopsFS is away":
+							return &connectionFailure{err: errors.New("no namenode answers")}
+						case then == "the delete fails":
+							s.then("remove", func(string) error { return errAway })
+						}
+						if at == "rename" {
+							return syscall.EPERM
+						}
+						return errAway
+					}
+					if at == "stat" { // the look after the mark
+						s.then("mark", func(string) error { s.then("stat", fail); return nil })
+					} else {
+						s.then(at, fail)
+					}
+					f := e.appender("log")
+					defer f.Close()
+					e.add(f, "ours\n")
+					assert.Error(t, f.Sync())
+					if then == "the delete runs" {
+						assert.Empty(t, e.hidden())
+					} else {
+						assert.Len(t, e.hidden(), 1)
+					}
+					if then == "HopsFS is away" {
+						assert.Zero(t, s.count("remove"), "the save would wait for HopsFS once more")
+					}
+					require.NoError(t, f.Sync())
+					assert.Equal(t, "old\nours\n", e.readRemote("log"))
+					assert.Empty(t, e.hidden())
+				})
+			})
+		}
+	}
+}
+
+// The folder of the log is renamed here right before the rename of a save, and takes the hidden file along.
+func TestAFolderRenamedBesideAMarkKeepsNoHiddenFile(t *testing.T) {
+	withOwnTag(t, func(e *wbEnv) {
+		require.NoError(t, e.ext.Mkdir(e.remote("d"), 0755))
+		e.writeRemote("d/log", "old\n")
+		s, wb := e.steps("d/log"), e.fs.WB
+		s.then("rename", func(string) error {
+			defer wb.moving(e.remote("d"))()
+			assert.NoError(t, e.ext.Rename(e.remote("d"), e.remote("d2")))
+			wb.renamed(e.remote("d"), e.remote("d2"))
+			return nil
+		})
+		require.NoError(t, addRow(e.local("d/log"), "ours\n"))
+		assert.Equal(t, "old\nours\n", e.readRemote("d2/log"))
+		infos, err := e.ext.ReadDir(e.remote("d2"))
+		require.NoError(t, err)
+		assert.Len(t, infos, 1)
+	})
+}
+
+// A sandbox is killed between its mark and its rename, and its mount starts again with the same tag. Meanwhile another
+// mount has moved the hidden file away, has the next mark, and is about to rename. The new mount must not take the first
+// mark for its own: it waits for that save, and one of the two lands.
+func TestAMountThatStartsAgainHasNoMarkYet(t *testing.T) {
+	withOwnTag(t, func(e *wbEnv) {
+		e.writeRemote("log", "old\n")
+		s, id := e.steps("log"), e.id("log")
+		again := path.Join(startMountProcess(t, buildMountBinary(t), e.dir, nil, "-writeBehind", "-writeBehindTempTag="+ownTag).dir, "log")
+		s.then("rename", func(h string) error { // this mount stands for the killed one, and stops here
+			assert.NoError(t, e.ext.Rename(h, tombOf(h)))
+			theirs := hiddenBeside(s.name, "the save of another mount")
+			e.writeRemote(path.Base(theirs), "old\ntheirs\n")
+			e.setMark("log", 1, id, theirs)
+			assert.NoError(t, addRow(again, "ours\n"))
+			assert.Error(t, e.ext.Rename(theirs, s.name), "both saves replaced one version")
+			assert.Equal(t, "old\nours\n", e.readRemote("log"))
+			return nil
+		})
+		require.NoError(t, addRow(e.local("log"), "first\n"))
+		assert.Equal(t, []string{"old", "ours", "first"}, e.rows("log"))
+	})
+}
+
 // A rename here is on its way when the save of new rows begins, and it reaches HopsFS after the save's last look at the
 // path, or after its mark. The save goes along, and takes the missing name for no other client's delete.
 func TestARenameThatLandsBesideAMark(t *testing.T) {
@@ -609,7 +708,9 @@ func TestAnFsyncFindsItsUploadAfterARename(t *testing.T) {
 		go func() { done <- wb.await(file, s.name, gen) }()
 		select {
 		case err := <-done:
+			close(held)
 			t.Errorf("the fsync did not wait: %v", err)
+			return
 		case <-time.After(300 * time.Millisecond):
 		}
 		close(held)
@@ -638,6 +739,7 @@ func TestAHolderThatMayNotBeMoved(t *testing.T) {
 				e.add(f, "ours\n")
 				assert.Error(t, f.Sync())
 				assert.Equal(t, "old\n", e.readRemote("log"))
+				assert.Equal(t, []string{path.Base(h)}, e.hidden(), "a copy of ours")
 				require.NoError(t, e.ext.Remove(h))
 				require.NoError(t, f.Sync())
 				require.NoError(t, f.Close())

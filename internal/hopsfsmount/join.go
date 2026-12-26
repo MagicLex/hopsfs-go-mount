@@ -180,7 +180,7 @@ func (wb *WriteBehind) joined(p string, file *FileINode, theirs Attrs, size int6
 	wb.mu.Lock()
 	defer wb.mu.Unlock()
 	if e, ok := wb.entries[p]; ok && e.file == file {
-		e.base, e.marked = &theirs, nil
+		e.base = &theirs
 		if e.counted {
 			wb.count(e, size)
 		}
@@ -227,7 +227,7 @@ func (wb *WriteBehind) settleDoubt(e *wbEntry, p string, base *Attrs) (*Attrs, e
 		file.unlockFileHandles()
 		file.onHopsFS = int64(doubt.Size)
 	case moved == nil:
-		wb.removeTomb(tomb)
+		wb.removeTemp(tomb)
 	default:
 		file.edited = true
 	}
