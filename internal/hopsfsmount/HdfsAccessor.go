@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"strconv"
 	"strings"
@@ -124,6 +125,10 @@ func (dfs *HdfsAccessorImpl) connectToNameNode() (*hdfs.Client, error) {
 	return client, nil
 }
 
+// dialDatanode gives a datanode 10 s to take a connection. The client sets no limit, so a write or a read would
+// wait for the kernel's, about two minutes, when the datanode has just gone and its address answers nothing.
+var dialDatanode = (&net.Dialer{Timeout: 10 * time.Second}).DialContext
+
 // Performs an attempt to connect to the HDFS name
 func (dfs *HdfsAccessorImpl) connectToNameNodeImpl() (*hdfs.Client, error) {
 	logger.Info(fmt.Sprintf("Connecting as user: %s UID: %d", hadoopUserName, hadoopUserID), nil)
@@ -136,6 +141,7 @@ func (dfs *HdfsAccessorImpl) connectToNameNodeImpl() (*hdfs.Client, error) {
 		User:                   hadoopUserName,
 		NamenodeDialTimeout:    NameNodeDialTimeout,
 		NamenodeTCPUserTimeout: NameNodeTCPUserTimeout,
+		DatanodeDialFunc:       dialDatanode,
 		NamenodeRetryBudget:    clientRetryBudget(NameNodeRetryBudget),
 		StreamsAside:           dfs.streamsAside,
 	}
