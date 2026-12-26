@@ -154,6 +154,23 @@ func (file *FileINode) onlyAddedTo() bool {
 	return true
 }
 
+// noReader reports whether a truncate to 0 takes the file from nobody here: each program that has it open can
+// write, and none can read, or there is only the one that truncates. Caller holds fileHandleMutex.
+func (file *FileINode) noReader() bool {
+	programs, reads := 0, false
+	for _, h := range file.activeHandles {
+		if h.mounts {
+			continue
+		}
+		if h.fileFlags.IsReadOnly() {
+			return false
+		}
+		programs++
+		reads = reads || !h.fileFlags.IsWriteOnly()
+	}
+	return !reads || programs == 1
+}
+
 // onlyAppenders: every handle that can write was opened to append. Caller holds fileHandleMutex.
 func (file *FileINode) onlyAppenders() bool {
 	for _, h := range file.activeHandles {
@@ -306,9 +323,9 @@ func (file *FileINode) heldForWriting() bool {
 // savedByAnother reports whether another client has saved the file since the copy that its handles share
 // was taken. Only for a file that is held for reading alone: they keep their file, and the open gets the
 // new one through a new node. At most one status every CacheAttrsTimeDuration. Caller holds fileHandleMutex.
-func (file *FileINode) savedByAnother() bool {
+func (file *FileINode) savedByAnother(writes bool) bool {
 	now := file.FileSystem.Clock.Now()
-	if file.unlinked.Load() || !now.After(file.sharedUntil) || len(file.activeHandles) == 0 || file.heldForWriting() {
+	if file.unlinked.Load() || !writes && !now.After(file.sharedUntil) || len(file.activeHandles) == 0 || file.heldForWriting() {
 		return false
 	}
 	p := file.AbsolutePath()

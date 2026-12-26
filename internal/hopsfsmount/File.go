@@ -769,6 +769,16 @@ func (file *FileINode) truncateWithoutHandle(ctx context.Context, size int64) er
 		file.unlockFile()
 		return err
 	}
+	file.lockFileHandles()
+	another := file.fileProxy != nil && file.savedByAnother(true)
+	if another {
+		file.leaveFolder()
+	}
+	file.unlockFileHandles()
+	if another {
+		file.unlockFile()
+		return syscall.ESTALE // as in NewFileHandle
+	}
 	own, err := file.NewFileHandle(true, fuse.OpenReadOnly)
 	gone := file.unlinked.Load() && !file.heldBeside(own) // as in Open
 	if gone && own != nil {
@@ -782,10 +792,13 @@ func (file *FileINode) truncateWithoutHandle(ctx context.Context, size int64) er
 		return err
 	}
 	defer own.Release(ctx, nil)
+	file.lockFileHandles()
+	own.mounts = true
+	file.unlockFileHandles()
 
 	file.lockData()
 	defer file.unlockData()
-	if err := file.upgradeHandleForWriting(Truncate, false); err != nil {
+	if err := file.upgradeHandleForWriting(Truncate, false, size == 0); err != nil {
 		return err
 	}
 	file.edited = true
@@ -993,7 +1006,7 @@ func (file *FileINode) downloadToStaging(stagingFile *os.File, operation string,
 // new name, or from the reader. When another client gave the name to another file, it is ESTALE:
 // the change has no file on HopsFS that it could go to.
 //
-// alone: the write is an append, and nobody here reads the file. It goes behind whatever has the name now.
+// alone: nobody here reads the file, and the write is an append or a truncate to 0. It takes whatever has the name now.
 func (file *FileINode) stagingForWrite(reader ReadSeekCloser, alone bool) (*os.File, error) {
 	for {
 		if file.unlinked.Load() {
@@ -1082,7 +1095,7 @@ func (file *FileINode) NewFileHandle(existsInDFS bool, flags fuse.OpenFlags) (*F
 		logger.Info("Opened file, RW handle", fh.logInfo(logger.Fields{Operation: operation, Flags: fh.fileFlags}))
 	} else {
 		readable := !flags.IsWriteOnly()
-		if file.fileProxy != nil && file.savedByAnother() {
+		if file.fileProxy != nil && file.savedByAnother(!flags.IsReadOnly()) {
 			file.leaveFolder()
 			return nil, syscall.ESTALE // the kernel looks the name up again and gets a new node
 		}
@@ -1091,6 +1104,11 @@ func (file *FileINode) NewFileHandle(existsInDFS bool, flags fuse.OpenFlags) (*F
 				if err := file.checkReadAccess(file.AbsolutePath()); err != nil {
 					return nil, err
 				}
+			}
+			// A listing or a stat gave the node the attributes of the file that has the name now.
+			if lookedUp := file.attrs().Inode; !flags.IsReadOnly() && sameFile(lookedUp, file.proxyInode.Load()) != nil {
+				file.leaveFolder()
+				return nil, syscall.ESTALE
 			}
 			logger.Info("Opened file, Returning existing handle", fh.logInfo(logger.Fields{Operation: operation, Flags: fh.fileFlags}))
 		} else {
@@ -1212,7 +1230,8 @@ func (file *FileINode) checkReadAccess(absPath string) error {
 // changes RO file handle to RW
 // Lock order: fileHandleMutex (1) alone
 // Called from Write/Truncate which hold dataMutex (3), so order is: dataMutex (3) → fileHandleMutex (1)
-func (file *FileINode) upgradeHandleForWriting(operation string, adds bool) error {
+// adds: the write is an append. empties: it is a truncate to 0, which keeps no byte of the file.
+func (file *FileINode) upgradeHandleForWriting(operation string, adds, empties bool) error {
 	file.lockFileHandles()
 	defer file.unlockFileHandles()
 
@@ -1244,12 +1263,15 @@ func (file *FileINode) upgradeHandleForWriting(operation string, adds bool) erro
 		// the staging copy cannot be made: the file stays readable and a later
 		// write tries the switch again.
 		file.fileProxy = nil
-		stagingFile, err := file.stagingForWrite(remoteROFileProxy.hdfsReader, adds && file.onlyAddedTo())
+		stagingFile, err := file.stagingForWrite(remoteROFileProxy.hdfsReader, adds && file.onlyAddedTo() || empties && file.noReader())
 		if err == nil {
 			err = file.setLocalCopy(stagingFile)
 		}
 		if err != nil {
 			file.fileProxy = remoteROFileProxy
+			if empties && err == syscall.ESTALE {
+				file.leaveFolder() // a reader keeps its file, and the kernel's second try gets a new node
+			}
 			return err
 		}
 

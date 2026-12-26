@@ -26,6 +26,8 @@ type FileHandle struct {
 	// A size change goes to every open handle, read-only and closed ones included, so it sets
 	// nothing here. Set before the handle is listed, then under the file's dataMutex.
 	owed bool
+	// mounts: the handle is the mount's own, for a truncate that names none. Protected by fileHandleMutex.
+	mounts bool
 }
 
 // Verify that *FileHandle implements necesary FUSE interfaces
@@ -52,7 +54,7 @@ func (fh *FileHandle) Truncate(size int64) error {
 
 	// as an optimization the file is initially opened in readonly mode. The upgrade only loads
 	// the content, and sets the base admit registers.
-	err := fh.File.upgradeHandleForWriting(Truncate, false)
+	err := fh.File.upgradeHandleForWriting(Truncate, false, size == 0)
 	if err != nil {
 		return err
 	}
@@ -126,7 +128,7 @@ func (fh *FileHandle) Write(ctx context.Context, req *fuse.WriteRequest, resp *f
 	// the content, and sets the base admit registers. A failed upgrade leaves the read only
 	// proxy, whose WriteAt is fatal, so its error must go back to the caller instead of into WriteAt.
 	adds := req.FileFlags&fuse.OpenAppend != 0 && req.Flags&fuse.WriteCache == 0
-	if err := fh.File.upgradeHandleForWriting(Write, adds); err != nil {
+	if err := fh.File.upgradeHandleForWriting(Write, adds, false); err != nil {
 		logger.Error("Failed to upgrade file handle for writing", fh.logInfo(logger.Fields{Operation: Write, Error: err}))
 		return err
 	}
