@@ -213,8 +213,9 @@ func (file *FileINode) Open(ctx context.Context, req *fuse.OpenRequest, resp *fu
 		return nil, err
 	}
 
-	// if page cache is not enabled then read directly from HopsFS
-	if !EnablePageCache {
+	// if page cache is not enabled then read directly from HopsFS. A file opened with O_SYNC or O_DSYNC goes
+	// through the page cache all the same: the kernel sends the fsync of such a write only then, one a call.
+	if !EnablePageCache && req.Flags&syscall.O_DSYNC == 0 {
 		resp.Flags = fuse.OpenDirectIO
 	}
 	if size := file.attrs().Size; size != file.toldSize.Load() && file.FileSystem.invalidateAttr != nil {

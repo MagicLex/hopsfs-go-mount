@@ -170,7 +170,7 @@ func (file *FileINode) markVersion(h *hiddenUpload, j int) (holder string, next 
 			return "", 0, err
 		}
 	}
-	file.joins = joinsOfSmall // no place is left until a listing deletes the hidden file: a conflict file, at once
+	file.noMoreJoins = true // no place is left until a listing deletes the hidden file: a conflict file, at once
 	return "", 0, errOtherVersion
 }
 

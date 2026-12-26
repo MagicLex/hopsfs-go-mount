@@ -130,6 +130,47 @@ func TestAnFsyncIsSeenByOthersAndSavesOnce(t *testing.T) {
 	})
 }
 
+// A write to a file that was opened with O_SYNC or O_DSYNC saves the file once, however many requests the
+// kernel makes of it, and the bytes are on HopsFS when it answers. Another program of the pod reads them.
+func TestASyncWriteSavesOnce(t *testing.T) {
+	large := strings.Repeat("n", 5<<20)
+	for name, flag := range map[string]int{"O_SYNC": unix.O_SYNC, "O_DSYNC": unix.O_DSYNC} {
+		for _, before := range []string{"", "old\n"} {
+			for _, pageCache := range []bool{true, false} {
+				t.Run(fmt.Sprintf("%s, %d bytes before, page cache %v", name, len(before), pageCache), func(t *testing.T) {
+					setForTest(t, &FsyncPace, 0)
+					withStagingCopies(t, pageCache, func(t *testing.T, e *openEnv) {
+						if before != "" {
+							e.writeRemote("f", before)
+						}
+						n := e.uploads()
+						f, err := os.OpenFile(e.local("f"), os.O_RDWR|os.O_APPEND|os.O_CREATE|flag, 0644)
+						require.NoError(e.t, err)
+						defer f.Close()
+						beside, err := os.Open(e.local("f"))
+						require.NoError(e.t, err)
+						defer beside.Close()
+						want := before
+						for i, more := range []string{large, "a row\n"} {
+							wrote, err := unix.Write(int(f.Fd()), []byte(more))
+							require.NoError(e.t, err)
+							require.Equal(e.t, len(more), wrote)
+							want += more
+							assert.EqualValues(e.t, i+1, n.Load(), "saves")
+							same(e.t, want, e.readRemote("f"), "on HopsFS")
+							for who, h := range map[string]*os.File{"the writer": f, "a reader beside it": beside} {
+								got, err := io.ReadAll(io.NewSectionReader(h, 0, int64(len(want))+1))
+								require.NoError(e.t, err)
+								same(e.t, want, string(got), who)
+							}
+						}
+					})
+				})
+			}
+		}
+	}
+}
+
 // owe makes the pace owe about wait to the next fsync of a small file.
 func (e *openEnv) owe(wait time.Duration) {
 	p := &e.fs.fsyncPace

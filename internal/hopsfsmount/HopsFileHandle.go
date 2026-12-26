@@ -106,13 +106,6 @@ func (fh *FileHandle) Read(ctx context.Context, req *fuse.ReadRequest, resp *fus
 // Responds to FUSE Write request
 // Lock order: dataMutex (3) → fileHandleMutex (1) via upgradeHandleForWriting
 func (fh *FileHandle) Write(ctx context.Context, req *fuse.WriteRequest, resp *fuse.WriteResponse) error {
-	if err := fh.write(req, resp); err != nil || EnablePageCache || req.FileFlags&syscall.O_DSYNC == 0 {
-		return err
-	}
-	return fh.File.Fsync(ctx, nil) // of O_SYNC and O_DSYNC: without the page cache the kernel asks for none
-}
-
-func (fh *FileHandle) write(req *fuse.WriteRequest, resp *fuse.WriteResponse) error {
 	fh.File.lockData()
 	defer fh.File.unlockData()
 
