@@ -34,11 +34,15 @@ import (
 // all before it.
 //
 // Anybody who may write the file can set such an attribute, so what it says is not believed: only a hidden file in
-// the folder of the name is ever moved.
+// the folder of the name is ever moved. When that one belongs to a save of another file, the save starts again.
 //
 // These are not held up by a mark, and look and rename as before: an older mount, hdfs, the REST API, and a mount whose
 // user may write the folder and not the file. Two mounts can also miss each other when somebody takes another
 // attribute off a file that has all its places in use.
+//
+// The hidden file with the further places goes when a pod's listing finds it old. A save asks whether it is still the
+// one whose places it has read, and right before the rename whether its mark still stands there. So a listing would
+// have to delete it after that, and another mount make its whole save, before the rename.
 
 const (
 	markKey  = "user.hopsfs-save."
@@ -99,13 +103,19 @@ type placed struct {
 }
 
 // setMark marks the version base that the path p has for the hidden file, from the attribute j on. It returns the
-// hidden file of a save that holds a mark, with the attribute to try after that one.
-func (wb *WriteBehind) setMark(p, group string, base Attrs, hidden string, j int) (holder string, next int, set placed, err error) {
+// hidden file of a save that holds a mark, with the attribute to try after that one. moreID keeps the id of the file
+// moreMarks whose places this save reads.
+func (wb *WriteBehind) setMark(p, group string, base Attrs, hidden string, j int, moreID *uint64) (holder string, next int, set placed, err error) {
 	connector, ours := wb.fs.getDFSConnector, mark{base.Inode, hidden}
 	for more := moreMarks(p, ours.id); j < 2*maxMarks; j++ {
 		on, k := p, j
 		if j >= maxMarks {
 			on, k = more, j-maxMarks
+		}
+		if on == more && k == 0 {
+			if *moreID, err = wb.idOf(more); err != nil {
+				return "", 0, placed{}, err
+			}
 		}
 		err := connector().SetMark(on, k, ours.String())
 		if err == syscall.EEXIST {
@@ -121,6 +131,14 @@ func (wb *WriteBehind) setMark(p, group string, base Attrs, hidden string, j int
 		}
 		if err == nil && on == more { // a listing of a pod's mount deletes an old one
 			err = connector().Chtimes(more, wb.fs.Clock.Now())
+		}
+		if err == nil && on == more && k > 0 {
+			if id, statErr := wb.idOf(more); statErr != nil {
+				return "", 0, placed{}, statErr
+			} else if id != *moreID { // made anew since: its places before this one were not read
+				j = maxMarks - 1
+				continue
+			}
 		}
 		switch {
 		case err == nil:
@@ -138,7 +156,7 @@ func (wb *WriteBehind) setMark(p, group string, base Attrs, hidden string, j int
 			if err != nil && err != syscall.EEXIST {
 				return "", 0, placed{}, err
 			}
-			j--
+			j = maxMarks - 1
 		case err == syscall.ENOSPC: // other attributes of the file take places too
 			j += maxMarks - k - 1
 		case err == syscall.EPERM:
@@ -159,7 +177,16 @@ func moreMarks(name string, id uint64) string {
 	return hiddenBeside(name, fmt.Sprintf("marks of %d", id))
 }
 
-// markLost: the mark does not hold others back any more, since a listing of an older mount has deleted moreMarks.
+// idOf is the id of the file p, 0 when there is none.
+func (wb *WriteBehind) idOf(p string) (uint64, error) {
+	a, err := wb.fs.getDFSConnector().Stat(p)
+	if err == syscall.ENOENT {
+		return 0, nil
+	}
+	return a.Inode, err
+}
+
+// markLost: the mark does not hold others back any more, since a listing has deleted moreMarks.
 func (wb *WriteBehind) markLost(set placed) (bool, error) {
 	if set.more == "" {
 		return false, nil
@@ -180,9 +207,10 @@ const firstMarkBytes = 8 << 20
 func (wb *WriteBehind) markVersion(e *wbEntry, p, group string, base Attrs, hidden string) (set placed, err error) {
 	e.upload = 0
 	e.marked = append(e.marked, hidden)
+	var moreID uint64
 	for next := 0; ; {
 		var holder string
-		if holder, next, set, err = wb.setMark(p, group, base, hidden, next); err != nil || holder == "" {
+		if holder, next, set, err = wb.setMark(p, group, base, hidden, next, &moreID); err != nil || holder == "" {
 			break
 		}
 		if err = wb.waitForHolder(e, p, base, holder); err != nil {
@@ -229,12 +257,28 @@ func (wb *WriteBehind) waitForHolder(e *wbEntry, p string, base Attrs, hidden st
 		time.Sleep(pause)
 		waited += pause
 	}
-	// EPERM: a sticky folder, and the hidden file is of another user. Then that user cannot replace this file either.
-	if err := connector().Rename2(hidden, tombOf(hidden), hdfs.RENAME_OPTION_NONE); err != nil && err != syscall.ENOENT && err != syscall.EPERM {
+	if err := connector().Rename2(hidden, tombOf(hidden), hdfs.RENAME_OPTION_NONE); err != nil && err != syscall.ENOENT &&
+		(err != syscall.EPERM || wb.ownerMayReplace(p, hidden)) {
 		return err
 	}
 	logger.Warn("Took over from another mount's save of this file that did not end", logger.Fields{Operation: Flush, Path: p, From: hidden})
 	return nil
+}
+
+// ownerMayReplace: in a sticky folder a hidden file of another user stays where it is. It holds nobody up when its owner
+// owns neither the folder nor the saved file, since HopsFS lets such a user replace neither.
+func (wb *WriteBehind) ownerMayReplace(p, hidden string) bool {
+	connector := wb.fs.getDFSConnector
+	h, err := connector().Stat(hidden)
+	if err != nil {
+		return true
+	}
+	for _, other := range []string{path.Dir(p), p} {
+		if a, err := connector().Stat(other); err != nil || a.DFSUserName == h.DFSUserName {
+			return true
+		}
+	}
+	return false
 }
 
 // removeTemp deletes the hidden file of an upload that did not land, or its tomb when another mount took it over.
