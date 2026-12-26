@@ -87,19 +87,24 @@ func TestWhatAnFsyncSavedOutlivesTheMount(t *testing.T) {
 		},
 	} {
 		for _, before := range []string{"", strings.Repeat("o", inBlocks) + "\n"} {
-			t.Run(fmt.Sprintf("%s, %d bytes before", name, len(before)), func(t *testing.T) {
-				withOpenEnv(t, func(t *testing.T, e *openEnv) {
-					if before != "" {
-						e.writeRemote("log", before)
-					}
-					pod := startMountProcess(t, bin, e.dir, nil, "-delaySyncUntilClose=false", "-enablePageCache")
-					f := write(t, path.Join(pod.dir, "log"))
-					require.NoError(t, pod.cmd.Process.Kill())
-					<-pod.done
-					f.Close()
-					same(t, before+"a row\n", e.readRemote("log"), "the log")
+			for _, pageCache := range []bool{true, false} { // the mount of a job has it, and that of a model deployment has not
+				if name == "msync" && !pageCache {
+					continue // the kernel maps no such file for writing
+				}
+				t.Run(fmt.Sprintf("%s, %d bytes before, page cache %v", name, len(before), pageCache), func(t *testing.T) {
+					withOpenEnv(t, func(t *testing.T, e *openEnv) {
+						if before != "" {
+							e.writeRemote("log", before)
+						}
+						pod := startMountProcess(t, bin, e.dir, nil, "-delaySyncUntilClose=false", fmt.Sprintf("-enablePageCache=%v", pageCache))
+						f := write(t, path.Join(pod.dir, "log"))
+						require.NoError(t, pod.cmd.Process.Kill())
+						<-pod.done
+						f.Close()
+						same(t, before+"a row\n", e.readRemote("log"), "the log")
+					})
 				})
-			})
+			}
 		}
 	}
 }
@@ -131,6 +136,13 @@ func (e *openEnv) owe(wait time.Duration) {
 	p.mutex.Lock()
 	defer p.mutex.Unlock()
 	p.at, p.balance = e.fs.Clock.Now(), -int64(wait.Seconds()*float64(p.perSecond))
+}
+
+// counted is what the fsyncs since the last line in the log have done.
+func (e *openEnv) counted() fsyncCount {
+	e.fs.fsyncPace.mutex.Lock()
+	defer e.fs.fsyncPace.mutex.Unlock()
+	return e.fs.fsyncPace.count
 }
 
 func timed(fn func() error) (time.Duration, error) {
@@ -219,6 +231,45 @@ func TestAProgramKilledInItsWaitEnds(t *testing.T) {
 	})
 }
 
+// A log that was rotated away is not saved any more, so its fsync neither waits nor pays.
+func TestAnFsyncOfAFileWithoutANameDoesNotWait(t *testing.T) {
+	fsyncEnv(t, 1<<20, func(e *openEnv) {
+		e.writeRemote("log", "old\n")
+		f := e.appender("log")
+		defer f.Close()
+		e.add(f, "a row\n")
+		require.NoError(e.t, os.Remove(e.local("log")))
+		e.owe(9 * time.Second)
+		took, err := timed(f.Sync)
+		require.NoError(e.t, err)
+		assert.Less(e.t, took, 2*time.Second)
+		assert.Zero(e.t, e.counted().saves)
+	})
+}
+
+// A save joins one version, and the next one is too large to be joined. The count of joins decides the pace on prod.
+func TestTheCountOfJoinsIsTheirNumber(t *testing.T) {
+	setForTest(t, &joinMaxBytes, 100)
+	fsyncEnv(t, 0, func(e *openEnv) {
+		e.writeRemote("log", "old\n")
+		s := e.steps()
+		s.then("mark", func(string, string) error {
+			e.replaceRemote("log", "old\n1\n")
+			s.then("create", func(string, string) error {
+				e.replaceRemote("log", strings.Repeat("o", 200)+"\n")
+				return nil
+			})
+			return nil
+		})
+		f := e.appender("log")
+		defer f.Close()
+		e.add(f, "ours\n")
+		assert.ErrorIs(e.t, f.Sync(), syscall.ESTALE)
+		assert.Len(e.t, e.conflictFiles("log"), 1)
+		assert.Equal(e.t, 1, e.counted().joins)
+	})
+}
+
 // The kernel holds the file while its fsync waits: another writer stands as long and no longer. Another
 // file is not held up, not even by a save that hangs.
 func TestWhoWaitsForAnFsync(t *testing.T) {
@@ -234,7 +285,11 @@ func TestWhoWaitsForAnFsync(t *testing.T) {
 		took, err := timed(func() error { _, err := second.WriteString("its row\n"); return err })
 		require.NoError(e.t, err)
 		assert.Less(e.t, took, 9*time.Second)
-		assert.Greater(e.t, <-done, 3*time.Second)
+		waited := <-done
+		assert.Greater(e.t, waited, 3*time.Second)
+		assert.InDelta(e.t, waited.Seconds()-0.5, took.Seconds(), 1, "the fsync began 500 ms before the write")
+		require.NoError(e.t, second.Sync())
+		assert.Equal(e.t, "a row\nits row\n", e.readRemote("log"))
 
 		saves, held := &cutSaves{}, make(chan struct{})
 		e.swapConnector(func(real HdfsAccessor) HdfsAccessor { saves.HdfsAccessor = real; return saves })

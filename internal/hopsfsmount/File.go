@@ -78,6 +78,7 @@ type FileINode struct {
 	doubt            unanswered    // the save whose rename may have run
 	marked           []string      // the hidden files that marks of ours on the version copyOf name
 	joins            int           // of the save that runs
+	noMoreJoins      bool          // of the save that runs
 	joinUntil        time.Time     // of the save that runs, mayJoin
 	uploadFirst      bool          // the save that runs failed before: it does not have others wait for its upload, marksFirst
 	conflictPath     string        // where the copy went when another client had saved the file
@@ -399,7 +400,7 @@ func (file *FileINode) flushToDFS(operation string) error {
 	defer file.InvalidateMetadataCache()
 
 	op := file.FileSystem.RetryPolicy.StartOperation()
-	file.joins, file.joinUntil, file.uploadFirst = 0, op.Expires, false
+	file.joins, file.noMoreJoins, file.joinUntil, file.uploadFirst = 0, false, op.Expires, false
 	asked, waits := false, int(quotaCounted/time.Second) // for room in the quota
 	for {
 		if file.unlinked.Load() { // since the attempt before
@@ -550,7 +551,7 @@ func (file *FileINode) flushAttempt(operation string) (err error) {
 			}
 			file.removeHidden(hidden, nil)
 			if err = file.joinOther(lrwfp); err == nil {
-				file.joins, err = joinsOfSmall, errJoined // the next attempt uploads first, and finds out where its copy goes
+				file.noMoreJoins, err = true, errJoined // the next attempt uploads first, and finds out where its copy goes
 			}
 			return err
 		}
@@ -658,7 +659,7 @@ func (file *FileINode) Fsync(ctx context.Context, req *fuse.FsyncRequest) error 
 	one := fsyncCount{longest: file.waitForFsync(ctx)}
 	file.lockData()
 	defer file.unlockData()
-	if file.isDirty {
+	if file.isDirty && !file.unlinked.Load() {
 		one.saves, one.sent, one.again = 1, file.sizeToSave(), file.again
 	}
 	err := file.flushToDFS(Fsync)

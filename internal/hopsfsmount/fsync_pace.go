@@ -39,7 +39,7 @@ type fsyncCount struct {
 // fsyncLine is how the line of the counts begins, at the level that a pod's mount logs. It names no file.
 const fsyncLine = "Fsyncs of this mount"
 
-// add counts one fsync, and writes the line once a minute at most.
+// add counts one fsync, and writes the line once a minute at most. The mount's end writes the last one.
 func (p *fsyncPace) add(now time.Time, one fsyncCount) {
 	p.mutex.Lock()
 	defer p.mutex.Unlock()
@@ -55,9 +55,23 @@ func (p *fsyncPace) add(now time.Time, one fsyncCount) {
 	c.joins += one.joins
 	c.longest = max(c.longest, one.longest)
 	if now.Sub(c.since) >= time.Minute {
-		logger.Warn(fmt.Sprintf("%s: %d calls, %d saves, %d failed, %d bytes sent, %d of them again, %d joins, longest wait %d ms, in %d s", fsyncLine,
-			c.calls, c.saves, c.failed, c.sent, c.again, c.joins, c.longest.Milliseconds(), int(now.Sub(c.since).Seconds())), logger.Fields{Operation: Fsync})
-		*c = fsyncCount{}
+		c.write(now)
+	}
+}
+
+// write writes the line and begins to count anew. Caller holds mutex.
+func (c *fsyncCount) write(now time.Time) {
+	logger.Warn(fmt.Sprintf("%s: %d calls, %d saves, %d failed, %d bytes sent, %d of them again, %d joins, longest wait %d ms, in %d s", fsyncLine,
+		c.calls, c.saves, c.failed, c.sent, c.again, c.joins, c.longest.Milliseconds(), int(now.Sub(c.since).Seconds())), logger.Fields{Operation: Fsync})
+	*c = fsyncCount{}
+}
+
+// end writes what is counted and not in the log yet.
+func (p *fsyncPace) end(now time.Time) {
+	p.mutex.Lock()
+	defer p.mutex.Unlock()
+	if p.count.calls > 0 {
+		p.count.write(now)
 	}
 }
 
@@ -90,7 +104,7 @@ func (p *fsyncPace) take(now time.Time, cost int64) time.Duration {
 // the save: an fsync that fails for a program's timer would read as a broken disk.
 func (file *FileINode) waitForFsync(ctx context.Context) time.Duration {
 	file.lockData()
-	dirty, again := file.isDirty, file.again
+	dirty, again := file.isDirty && !file.unlinked.Load(), file.again // a file without a name is not saved
 	file.unlockData()
 	if !dirty {
 		return 0

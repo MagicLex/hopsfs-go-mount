@@ -139,6 +139,7 @@ func (filesystem *FileSystem) Unmount(mountPoint string) error {
 		return nil
 	}
 	filesystem.Mounted = false
+	filesystem.fsyncPace.end(filesystem.Clock.Now())
 	logger.Info("Unmounting...", nil)
 	cmd := exec.Command("fusermount3", "-zu", mountPoint)
 	err := cmd.Run()

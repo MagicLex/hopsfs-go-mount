@@ -44,8 +44,8 @@ const joinsPerSave = 2
 var joinsOfSmall = 60 // a variable for the tests
 
 func (file *FileINode) mayJoin() bool {
-	return file.joins < joinsPerSave || file.joins < joinsOfSmall && uint64(file.joins)*uint64(max(file.copyOf.size, 0)) < joinMaxBytes &&
-		file.FileSystem.Clock.Now().Before(file.joinUntil)
+	return !file.noMoreJoins && (file.joins < joinsPerSave || file.joins < joinsOfSmall && uint64(file.joins)*uint64(max(file.copyOf.size, 0)) < joinMaxBytes &&
+		file.FileSystem.Clock.Now().Before(file.joinUntil))
 }
 
 // joinOther joins another client's version in a save. errJoined: the save starts again. nil: our copy cannot go behind

@@ -91,4 +91,7 @@ func TestTheCountsOfAMinute(t *testing.T) {
 	assert.Equal(t, fsyncCount{since: now, calls: 2, saves: 1, failed: 1, sent: 10, again: 4, joins: 2, longest: 3 * time.Second}, p.count)
 	p.add(now.Add(time.Minute), fsyncCount{})
 	assert.Zero(t, p.count, "the line is written")
+	p.add(now.Add(2*time.Minute), fsyncCount{saves: 1})
+	p.end(now.Add(2 * time.Minute))
+	assert.Zero(t, p.count, "the mount ends in the first minute")
 }
