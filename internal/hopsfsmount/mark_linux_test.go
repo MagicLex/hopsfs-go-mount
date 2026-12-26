@@ -698,6 +698,25 @@ func TestASaveBesideWhatADeadRunLeft(t *testing.T) {
 	})
 }
 
+// The look costs one listing for a folder, and none for one that this mount has made: a program that unpacks an archive
+// makes thousands.
+func TestTheLookForDeadUploadsListsAFolderOnce(t *testing.T) {
+	setForTest(t, &WriteBehindTempTag, ownTag)
+	withWindow(t, longWindow, func(e *wbEnv, c *countingAccessor) {
+		require.NoError(t, e.ext.Mkdir(e.remote("theirs"), 0755))
+		require.NoError(t, os.Mkdir(e.local("ours"), 0755))
+		for dir, lists := range map[string]int{"theirs": 1, "ours": 0} {
+			_, before := c.in(e.remote(dir))
+			for i := range 5 { // one name: a second absent one lets the mount list the folder for its own record
+				e.writeLocal(dir+"/table.csv", fmt.Sprint(i))
+				require.Empty(t, e.drain())
+			}
+			_, after := c.in(e.remote(dir))
+			assert.Equal(t, lists, after-before, dir)
+		}
+	})
+}
+
 // The look for the files of a dead run meets an upload of this run in the same folder, and leaves it alone. The numbers
 // go on after the largest one.
 func TestTheLookForDeadUploadsKeepsThoseOfThisRun(t *testing.T) {

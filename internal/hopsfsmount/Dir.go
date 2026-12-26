@@ -255,6 +255,9 @@ func (dir *DirINode) Mkdir(ctx context.Context, req *fuse.MkdirRequest) (fs.Node
 	}
 	logger.Debug("mkdir successful with group", logger.Fields{Operation: Mkdir, Path: targetPath, Group: groupName})
 	dir.entriesChanged.Store(true)
+	if wb := dir.FileSystem.WB; wb != nil {
+		wb.madeHere(targetPath)
+	}
 
 	dir.removeNegativeCacheEntry(req.Name)
 	newInode := dir.addOrUpdateChildInodeAttrs(Mkdir, req.Name,

@@ -114,6 +114,13 @@ func (wb *WriteBehind) dropDeadUploads(dir string) {
 	}
 }
 
+// madeHere: the folder is new, so no earlier run left a file there.
+func (wb *WriteBehind) madeHere(dir string) {
+	wb.mu.Lock()
+	defer wb.mu.Unlock()
+	wb.looked[dir] = true
+}
+
 // ofThisRun: the hidden file has a number that this mount has given to an upload.
 func (wb *WriteBehind) ofThisRun(name string) bool {
 	const from = len(".hopsfs-") + 16 // the hash of the file's name, see wbTempName
