@@ -266,7 +266,7 @@ func (wb *WriteBehind) dropMarked(e *wbEntry) {
 		return
 	}
 	wb.mu.Lock()
-	dir := path.Dir(e.path)
+	dir, moving := path.Dir(e.path), wb.onTheMove(e.path)
 	wb.mu.Unlock()
 	e.marked = slices.DeleteFunc(e.marked, func(hidden string) bool {
 		if hidden == e.doubtTemp {
@@ -278,8 +278,23 @@ func (wb *WriteBehind) dropMarked(e *wbEntry) {
 				return err == nil
 			}
 		}
-		return true
+		return !moving // it may be in the folder's new place, which e does not know yet
 	})
+}
+
+// dropLeft deletes the hidden files of an entry that nobody saves again: it was dropped from the entries. Caller holds
+// file.dataMutex.
+func (wb *WriteBehind) dropLeft(e *wbEntry) {
+	wb.mu.Lock()
+	if e.doubt != nil {
+		e.marked = append(e.marked, e.doubtTemp) // its rename, when it still comes, finds nothing
+		e.doubt, e.doubtTemp = nil, ""
+	}
+	if e.state == wbFailed && e.upload != 0 {
+		e.marked = append(e.marked, path.Join(path.Dir(e.path), wbTempName(path.Base(e.path), e.upload)))
+	}
+	wb.mu.Unlock()
+	wb.dropMarked(e)
 }
 
 // removeTemp deletes the hidden file of an upload that did not land.

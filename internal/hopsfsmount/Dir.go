@@ -456,7 +456,7 @@ func (dir *DirINode) Remove(ctx context.Context, req *fuse.RemoveRequest) error 
 		logger.Info("Removed path", logger.Fields{Operation: Remove, Path: targetPath})
 	} else {
 		if err == syscall.ENOENT && wb != nil {
-			wb.unlinked(targetPath) // another client deleted it: the conflict that left here ends too
+			wb.unlinked(targetPath, file) // another client deleted it: the conflict that left here ends too
 			if file != nil {
 				file.closeDroppedStaging()
 			}

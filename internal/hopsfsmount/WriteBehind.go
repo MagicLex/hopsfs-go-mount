@@ -11,6 +11,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"path"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -103,12 +104,14 @@ type WriteBehind struct {
 	ownTag  string          // the tag this mount was given, when it has the form of one: no other living mount has it
 	moves   map[string]bool // paths whose rename is on its way to HopsFS
 	uploads atomic.Uint32   // the number in the name of the last hidden file
+	begin   uint32          // the one before the first
+	looked  map[string]bool // folders where dropDeadUploads has run
 }
 
 func NewWriteBehind(fs *FileSystem) *WriteBehind {
-	wb := &WriteBehind{fs: fs, entries: map[string]*wbEntry{}, moves: map[string]bool{}}
+	wb := &WriteBehind{fs: fs, entries: map[string]*wbEntry{}, moves: map[string]bool{}, looked: map[string]bool{}, begin: rand.Uint32()}
 	// A mount that starts again has the tag of the one before, whose marks still stand: they must not name its files.
-	wb.uploads.Store(rand.Uint32())
+	wb.uploads.Store(wb.begin)
 	if WriteBehindTempTag == "" {
 		WriteBehindTempTag, _ = os.Hostname() // every sandbox has the same one
 	} else if wbTagOnly.MatchString(WriteBehindTempTag) {
@@ -128,6 +131,15 @@ func NewWriteBehind(fs *FileSystem) *WriteBehind {
 func wbTempName(name string, upload uint32) string {
 	sum := sha256.Sum256([]byte(name))
 	return fmt.Sprintf(".hopsfs-%x%08x-%s", sum[:8], upload, WriteBehindTempTag)
+}
+
+// nextUpload is the number of an upload that begins. 0 means none.
+func (wb *WriteBehind) nextUpload() uint32 {
+	for {
+		if n := wb.uploads.Add(1); n != 0 {
+			return n
+		}
+	}
 }
 
 // Registers a file created through this mount (HopsFS does not have it until its first
@@ -482,6 +494,7 @@ func (wb *WriteBehind) publishGen(e *wbEntry, p string, base *Attrs, gen uint64,
 		tuple, conflictPath, err = wb.publish(e, p, base, gen)
 	}
 	if err == nil && conflictPath == "" {
+		wb.dropMarked(e) // of a round before, when its delete failed then
 		// The copy may be a newer one than before the upload (join). All of it is on HopsFS now.
 		if stagedMtime, err = file.stagedMtime(); err == nil {
 			file.onHopsFS, file.edited, file.cut = int64(tuple.Size), false, false
@@ -498,7 +511,7 @@ func (wb *WriteBehind) publishGen(e *wbEntry, p string, base *Attrs, gen uint64,
 		err = e.err
 		logger.Error("Write-behind conflict: HopsFS keeps the other version", logger.Fields{Operation: Flush, Path: e.path, To: conflictPath})
 	default:
-		e.landed, e.base, e.marked = gen, &tuple, nil
+		e.landed, e.base = gen, &tuple
 		if e.staged > gen {
 			e.state = wbQueued
 			wb.queue = append(wb.queue, e)
@@ -560,7 +573,9 @@ var errTempGone = errors.New("the hidden upload file is gone")
 // may run meanwhile: then the content goes to the path the file has now.
 func (wb *WriteBehind) publish(e *wbEntry, p string, base *Attrs, gen uint64) (_ Attrs, _ string, failed error) {
 	defer func() {
-		if failed != nil && (!hopsFSAway(failed) || maybeRan(failed)) { // else each delete would wait for HopsFS once more
+		// A call that was not sent: each delete would wait for HopsFS once more, so the next upload does them. After one
+		// that was sent and not answered they run, and each can wait up to 5 minutes when HopsFS is still away.
+		if failed != nil && (!hopsFSAway(failed) || maybeRan(failed)) {
 			wb.dropMarked(e)
 		}
 	}()
@@ -574,6 +589,7 @@ func (wb *WriteBehind) publish(e *wbEntry, p string, base *Attrs, gen uint64) (_
 			return Attrs{}, "", err
 		}
 		wb.dropMarked(e)
+		wb.dropDeadUploads(path.Dir(p))
 		tuple, conflict, err := wb.publishOnce(e, p, base, gen, turns)
 		if err == errJoined {
 			turns.joins++
@@ -651,11 +667,11 @@ func (wb *WriteBehind) publishOnce(e *wbEntry, p string, base *Attrs, gen uint64
 		return Attrs{}, "", fmt.Errorf("no staged copy of %s", p)
 	}
 	if e.upload == 0 {
-		e.upload = wb.uploads.Add(1)
+		e.upload = wb.nextUpload()
 	}
 	temp, mayJoin, marked := path.Join(path.Dir(p), wbTempName(path.Base(p), e.upload)), wb.mayJoin(turns, base), placed{}
 	again := func() { // writes to a file of another name: the mark of this one stands, and it may have been taken over
-		e.upload, marked = wb.uploads.Add(1), placed{}
+		e.upload, marked = wb.nextUpload(), placed{}
 		temp = path.Join(path.Dir(p), wbTempName(path.Base(p), e.upload))
 	}
 	group := file.attrs().DFSGroupName
@@ -756,6 +772,7 @@ func (wb *WriteBehind) publishOnce(e *wbEntry, p string, base *Attrs, gen uint64
 		wbStage("before-rename", p)
 		switch err := wb.fs.getDFSConnector().Rename2(temp, p, hdfs.RENAME_OPTION_NONE); {
 		case err == nil:
+			e.marked = slices.DeleteFunc(e.marked, func(hidden string) bool { return hidden == temp })
 			return tuple, "", nil
 		case err == syscall.ENOENT: // another mount took over, or a rename here took the folder along: a rename that may have run is not sent again
 			return Attrs{}, "", errTempGone
@@ -1038,7 +1055,8 @@ func (wb *WriteBehind) Discard(file *FileINode) error {
 	}
 	p := file.AbsolutePath()
 	wb.mu.Lock()
-	if e, ok := wb.entries[p]; ok {
+	e, ok := wb.entries[p]
+	if ok {
 		if e.state == wbQueued || e.state == wbUploading {
 			wb.mu.Unlock()
 			return syscall.EBUSY
@@ -1048,6 +1066,9 @@ func (wb *WriteBehind) Discard(file *FileINode) error {
 		wb.cond.Broadcast()
 	}
 	wb.mu.Unlock()
+	if ok {
+		wb.dropLeft(e)
+	}
 
 	file.isDirty = false
 	if file.fileProxy != nil {
@@ -1071,15 +1092,27 @@ func (wb *WriteBehind) Discard(file *FileINode) error {
 	return nil
 }
 
-// Drops the entry of a file unlinked, or replaced by a rename, through the mount.
-func (wb *WriteBehind) unlinked(p string) {
+// Drops the entry of a file unlinked, or replaced by a rename, through the mount, and the hidden files of its saves that
+// did not land. held is the file whose dataMutex the caller holds, or nil.
+func (wb *WriteBehind) unlinked(p string, held *FileINode) {
 	wb.mu.Lock()
-	defer wb.mu.Unlock()
-	if e, ok := wb.entries[p]; ok {
+	e, ok := wb.entries[p]
+	if ok {
 		wb.uncount(e)
 		delete(wb.entries, p)
 		wb.cond.Broadcast()
 	}
+	wb.mu.Unlock()
+	if !ok {
+		return
+	}
+	if e.file != held {
+		if !e.file.dataMutex.TryLock() {
+			return // an upload of it drops them when it ends, and else the next run of this mount
+		}
+		defer e.file.unlockData()
+	}
+	wb.dropLeft(e)
 }
 
 // Waits for p's queued or uploading generation, so an unlink or rename sees HopsFS current.

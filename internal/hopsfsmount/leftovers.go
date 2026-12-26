@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"path"
 	"regexp"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -81,6 +82,48 @@ func (dir *DirINode) hasVisibleChild() bool {
 	return err == nil
 }
 
+// dropDeadUploads deletes the hidden uploads that earlier runs of this mount left in dir. A run that was killed during
+// an upload leaves one, as large as the file, and no later upload writes over it. It runs before the first upload to a
+// folder, and lists it once. No other living mount has the tag. Were that wrong, the other save finds its hidden file
+// gone and uploads again. A cleanup never fails a save.
+func (wb *WriteBehind) dropDeadUploads(dir string) {
+	wb.mu.Lock()
+	done := wb.ownTag == "" || wb.looked[dir]
+	wb.looked[dir] = true
+	wb.mu.Unlock()
+	if done {
+		return
+	}
+	entries, err := wb.fs.getDFSConnector().ReadDir(dir)
+	for _, a := range entries {
+		if !a.Mode.IsRegular() || wbTempTag(a.Name) != wb.ownTag || wb.ofThisRun(a.Name) {
+			continue
+		}
+		p := path.Join(dir, a.Name)
+		if rmErr := wb.removeTemp(p); rmErr == nil {
+			logger.Warn("Deleted the hidden upload file of an earlier run of this mount", logger.Fields{Operation: Flush, Path: p, FileSize: a.Size, ModTime: a.Mtime.UTC().Format(time.RFC3339)})
+		} else if hopsFSAway(rmErr) {
+			err = rmErr
+			break
+		}
+	}
+	if hopsFSAway(err) { // the next upload looks again
+		wb.mu.Lock()
+		delete(wb.looked, dir)
+		wb.mu.Unlock()
+	}
+}
+
+// ofThisRun: the hidden file has a number that this mount has given to an upload.
+func (wb *WriteBehind) ofThisRun(name string) bool {
+	const from = len(".hopsfs-") + 16 // the hash of the file's name, see wbTempName
+	if !strings.HasPrefix(name, ".hopsfs-") || len(name) < from+8 {
+		return false
+	}
+	n, err := strconv.ParseUint(name[from:from+8], 16, 32)
+	return err == nil && uint32(n)-wb.begin <= wb.uploads.Load()-wb.begin // the numbers go on after the largest one
+}
+
 // removeLeftovers deletes the upload temps of mounts that are gone from the directory dir, when it
 // holds nothing else. It returns whether the directory may be deleted now.
 func (wb *WriteBehind) removeLeftovers(dir string) bool {
@@ -127,7 +170,7 @@ func (wb *WriteBehind) removeLeftovers(dir string) bool {
 		}
 	}
 	for _, a := range entries {
-		// HopsFS deletes by name, and a mount uses the same name again for the same file.
+		// HopsFS deletes by name, and an older mount uses the same name again for the same file.
 		p := path.Join(dir, a.Name)
 		current, err := wb.fs.getDFSConnector().Stat(p)
 		if err == syscall.ENOENT {

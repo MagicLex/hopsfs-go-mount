@@ -343,7 +343,7 @@ func (file *FileINode) unlink(p string, locked bool) {
 	}
 	file.unlinked.Store(true)
 	if wb := file.FileSystem.WB; wb != nil {
-		wb.unlinked(p)
+		wb.unlinked(p, file)
 		file.closeDroppedStaging()
 	}
 }
