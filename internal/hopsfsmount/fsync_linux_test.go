@@ -7,6 +7,7 @@ package hopsfsmount
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -69,6 +70,19 @@ func TestWhatAnFsyncSavedOutlivesTheMount(t *testing.T) {
 			require.NoError(t, err)
 			_, err = f.WriteString("a row\n")
 			require.NoError(t, err)
+			return f
+		},
+		"msync": func(t *testing.T, name string) *os.File {
+			f, err := os.OpenFile(name, os.O_RDWR|os.O_CREATE, 0644)
+			require.NoError(t, err)
+			end, err := f.Seek(0, io.SeekEnd)
+			require.NoError(t, err)
+			require.NoError(t, f.Truncate(end+6))
+			m, err := unix.Mmap(int(f.Fd()), 0, int(end)+6, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED)
+			require.NoError(t, err)
+			defer unix.Munmap(m)
+			copy(m[end:], "a row\n")
+			require.NoError(t, unix.Msync(m, unix.MS_SYNC))
 			return f
 		},
 	} {
@@ -300,4 +314,221 @@ func TestTwoMountsFsyncOneLog(t *testing.T) {
 			})
 		})
 	}
+}
+
+// The quota refuses the save of an fsync: the program hears it, and the old file stays. Each such fsync costs
+// what it would have sent again, so a loop of them is paced.
+func TestAnFsyncThatTheQuotaRefuses(t *testing.T) {
+	fsyncEnv(t, 64<<10, func(e *openEnv) { // one save costs 640 KB of it at most, ten seconds' worth
+		old := strings.Repeat("o", 2<<20)
+		e.writeRemote("f", old)
+		setQuota(e.t, e, 3<<20)
+		f, err := os.OpenFile(e.local("f"), os.O_RDWR, 0)
+		require.NoError(e.t, err)
+		defer f.Close()
+		left := func() int64 {
+			p := &e.fs.fsyncPace
+			p.mutex.Lock()
+			defer p.mutex.Unlock()
+			return p.balance
+		}
+		for i := range 2 {
+			e.owe(-10 * time.Second)
+			_, err = f.WriteAt([]byte("new"), 0)
+			require.NoError(e.t, err)
+			assert.ErrorIs(e.t, f.Sync(), syscall.EDQUOT, "fsync %d", i)
+			assert.LessOrEqual(e.t, left(), int64(300<<10), "fsync %d is paid for", i)
+		}
+		same(e.t, old, e.readRemote("f"), "the file on HopsFS")
+	})
+}
+
+// A program writes a file anew in place: after an fsync half way HopsFS has the half. One that writes to a second name
+// and renames it leaves the old file whole until then.
+func TestAnFsyncHalfWay(t *testing.T) {
+	fsyncEnv(t, 0, func(e *openEnv) {
+		old, half := strings.Repeat("o", inBlocks), strings.Repeat("n", inBlocks/2)
+		e.writeRemote("f", old)
+		tmp, err := os.Create(e.local("f.tmp"))
+		require.NoError(e.t, err)
+		e.add(tmp, half)
+		require.NoError(e.t, tmp.Sync())
+		same(e.t, old, e.readRemote("f"), "the old file")
+		e.add(tmp, half)
+		require.NoError(e.t, tmp.Sync())
+		require.NoError(e.t, tmp.Close())
+		require.NoError(e.t, os.Rename(e.local("f.tmp"), e.local("f")))
+		same(e.t, half+half, e.readRemote("f"), "after the rename")
+
+		f, err := os.OpenFile(e.local("f"), os.O_WRONLY|os.O_TRUNC, 0)
+		require.NoError(e.t, err)
+		e.add(f, half)
+		require.NoError(e.t, f.Sync())
+		same(e.t, half, e.readRemote("f"), "the half in place")
+		require.NoError(e.t, f.Close())
+	})
+}
+
+// The file or its folder gets another name, or the file is deleted, while an fsync waits for the pace or uploads.
+func TestARenameOrADeleteDuringAnFsync(t *testing.T) {
+	for _, waits := range []bool{true, false} {
+		for what, c := range map[string]struct {
+			change func(e *openEnv) error
+			at     string // "": nowhere
+		}{
+			"rename":               {func(e *openEnv) error { return os.Rename(e.local("d/log"), e.local("d/log.1")) }, "d/log.1"},
+			"rename of the folder": {func(e *openEnv) error { return os.Rename(e.local("d"), e.local("d2")) }, "d2/log"},
+			"delete":               {func(e *openEnv) error { return os.Remove(e.local("d/log")) }, ""},
+		} {
+			t.Run(fmt.Sprintf("%s, in the wait=%v", what, waits), func(t *testing.T) {
+				fsyncEnv(t, 1<<20, func(e *openEnv) {
+					require.NoError(e.t, os.Mkdir(e.local("d"), 0755))
+					e.writeLocal("d/log", "old\n")
+					f, err := os.OpenFile(e.local("d/log"), os.O_WRONLY|os.O_APPEND, 0)
+					require.NoError(e.t, err)
+					e.add(f, "a row\n")
+					changed, begun := make(chan error, 1), make(chan struct{})
+					if waits {
+						e.owe(3 * time.Second)
+						time.AfterFunc(time.Second, func() { close(begun) })
+					} else {
+						e.owe(-10 * time.Second)
+						saves := &cutSaves{}
+						e.swapConnector(func(real HdfsAccessor) HdfsAccessor { saves.HdfsAccessor = real; return saves })
+						var once atomic.Bool
+						cut := func(at string) error {
+							if at == "write" && once.CompareAndSwap(false, true) {
+								close(begun)
+								time.Sleep(time.Second)
+							}
+							return nil
+						}
+						saves.cut.Store(&cut)
+					}
+					go func() { <-begun; changed <- c.change(e) }()
+					took, err := timed(f.Sync)
+					if what == "rename of the folder" && waits {
+						assert.Len(e.t, changed, 1, "the folder does not wait for the pace")
+					}
+					require.NoError(e.t, <-changed)
+					require.NoError(e.t, err)
+					assert.Less(e.t, took, 15*time.Second)
+					require.NoError(e.t, f.Close())
+					if c.at != "" {
+						assert.Equal(e.t, "old\na row\n", e.readRemote(c.at))
+					}
+					for _, dir := range []string{"d", "d2"} {
+						infos, err := e.ext.ReadDir(e.remote(dir))
+						if os.IsNotExist(err) {
+							continue
+						}
+						require.NoError(e.t, err)
+						for _, fi := range infos {
+							assert.Equal(e.t, path.Base(c.at), fi.Name(), "in %s", dir)
+						}
+					}
+				})
+			})
+		}
+	}
+}
+
+// The mount is told to end while an fsync uploads. What the fsync answered is true: with an error the old file is
+// whole, and with none the new one.
+func TestASIGTERMDuringAnFsync(t *testing.T) {
+	bin := buildMountBinary(t)
+	withOpenEnv(t, func(t *testing.T, e *openEnv) {
+		old, next := strings.Repeat("o", inBlocks), strings.Repeat("n", 60<<20)
+		e.writeRemote("f", old)
+		pod := startMountProcess(t, bin, e.dir, nil, "-delaySyncUntilClose=false", "-fsyncPace=0", "-enablePageCache")
+		f, err := os.OpenFile(path.Join(pod.dir, "f"), os.O_RDWR, 0)
+		require.NoError(t, err)
+		defer f.Close()
+		_, err = f.WriteAt([]byte(next), 0)
+		require.NoError(t, err)
+		answer := make(chan error, 1)
+		go func() { answer <- f.Sync() }()
+		require.Eventually(t, func() bool { return len(e.hidden()) > 0 }, 20*time.Second, 5*time.Millisecond, "the upload")
+		require.NoError(t, pod.cmd.Process.Signal(syscall.SIGTERM))
+		err = <-answer
+		<-pod.done
+		if err == nil {
+			same(t, next, e.readRemote("f"), "the new file")
+		} else {
+			same(t, old, e.readRemote("f"), "the old file")
+		}
+		t.Logf("the fsync said %v", err)
+	})
+}
+
+// Four programs write their own parts of one file and call fsync after each piece, as a download in parts does.
+func TestWritersOfOneFileThatFsync(t *testing.T) {
+	const writers, pieces, piece = 4, 4, 256 << 10
+	for _, pace := range []int64{0, 2 << 20} {
+		t.Run(fmt.Sprintf("pace=%d", pace), func(t *testing.T) {
+			fsyncEnv(t, pace, func(e *openEnv) {
+				want := make([]byte, writers*pieces*piece)
+				for i := range want {
+					want[i] = byte('a' + i/piece%26)
+				}
+				var all sync.WaitGroup
+				for w := range writers {
+					f, err := os.OpenFile(e.local("f"), os.O_RDWR|os.O_CREATE, 0644)
+					require.NoError(e.t, err)
+					all.Add(1)
+					go func() {
+						defer all.Done()
+						for n := range pieces {
+							at := (w*pieces + n) * piece
+							_, err := f.WriteAt(want[at:at+piece], int64(at))
+							assert.NoError(e.t, err)
+							assert.NoError(e.t, f.Sync(), "writer %d, piece %d", w, n)
+						}
+						assert.NoError(e.t, f.Close())
+					}()
+				}
+				all.Wait()
+				same(e.t, string(want), e.readRemote("f"), "the file")
+				assert.Empty(e.t, e.conflictFiles("f"))
+			})
+		})
+	}
+}
+
+// Another mount reads a log of 300 KB whole while each fsync here replaces it. What it gets is the log after one of the
+// saves. A read that fails is counted: HopsFS deletes the old blocks at once, HABLE-488.
+func TestAReaderBesideEachFsync(t *testing.T) {
+	bin := buildMountBinary(t)
+	fsyncEnv(t, 0, func(e *openEnv) {
+		first := strings.Repeat("o", 300<<10) + "\n"
+		e.writeRemote("log", first)
+		pod := startMountProcess(e.t, bin, e.dir, nil, "-enablePageCache")
+		var ended atomic.Bool
+		reads, failed := 0, 0
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			for !ended.Load() {
+				b, err := os.ReadFile(path.Join(pod.dir, "log"))
+				if reads++; err != nil {
+					failed++
+					continue
+				}
+				rows, whole := strings.CutPrefix(string(b), first)
+				if assert.True(e.t, whole, "%d bytes", len(b)) {
+					assert.Equal(e.t, strings.Repeat("a row\n", len(rows)/6), rows)
+				}
+			}
+		}()
+		f := e.appender("log")
+		for range 20 {
+			e.add(f, "a row\n")
+			require.NoError(e.t, f.Sync())
+		}
+		require.NoError(e.t, f.Close())
+		ended.Store(true)
+		<-done
+		e.t.Logf("MEASURED reads beside 20 saves: %d, failed %d", reads, failed)
+		assert.Greater(e.t, reads, failed)
+	})
 }
