@@ -274,28 +274,11 @@ func (file *FileINode) waitForHolder(hidden string) error {
 		time.Sleep(pause)
 		waited += pause
 	}
-	if err := connector().Rename2(hidden, tombOf(hidden), hdfs.RENAME_OPTION_NONE); err != nil && err != syscall.ENOENT &&
-		(err != syscall.EPERM || file.ownerMayReplace(hidden)) {
+	if err := connector().Rename2(hidden, tombOf(hidden), hdfs.RENAME_OPTION_NONE); err != nil && err != syscall.ENOENT {
 		return err
 	}
 	logger.Warn("Took over from another mount's save of this file that did not end", file.logInfo(logger.Fields{Operation: Flush, From: hidden}))
 	return nil
-}
-
-// ownerMayReplace: in a sticky folder a hidden file of another user stays where it is. It holds nobody up when its owner
-// owns neither the folder nor the saved file, since HopsFS lets such a user replace neither.
-func (file *FileINode) ownerMayReplace(hidden string) bool {
-	connector, name := file.FileSystem.getDFSConnector, file.AbsolutePath()
-	h, err := connector().Stat(hidden)
-	if err != nil {
-		return true
-	}
-	for _, p := range []string{path.Dir(name), name} {
-		if a, err := connector().Stat(p); err != nil || a.DFSUserName == h.DFSUserName {
-			return true
-		}
-	}
-	return false
 }
 
 // unanswered is a save whose rename may have run, or may still run. hidden "": there is none.
