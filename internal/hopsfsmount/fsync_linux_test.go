@@ -405,12 +405,18 @@ func TestARenameOrADeleteDuringAnFsync(t *testing.T) {
 						}
 						saves.cut.Store(&cut)
 					}
-					go func() { <-begun; changed <- c.change(e) }()
+					var changeTook time.Duration
+					go func() {
+						<-begun
+						var err error
+						changeTook, err = timed(func() error { return c.change(e) })
+						changed <- err
+					}()
 					took, err := timed(f.Sync)
-					if what == "rename of the folder" && waits {
-						assert.Len(e.t, changed, 1, "the folder does not wait for the pace")
-					}
 					require.NoError(e.t, <-changed)
+					if what == "rename of the folder" && waits {
+						assert.Less(e.t, changeTook, time.Second, "the folder does not wait for the pace, which has 2 s left")
+					}
 					require.NoError(e.t, err)
 					assert.Less(e.t, took, 15*time.Second)
 					require.NoError(e.t, f.Close())
