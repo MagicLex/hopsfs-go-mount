@@ -248,9 +248,7 @@ func TestWhoWaitsForAnFsync(t *testing.T) {
 	})
 }
 
-// Two pods add rows to one log and call fsync after each. HopsFS has no compare-and-swap, so one save can
-// take the place of a version that it has not seen. The pod whose saved row went with it is told, and
-// every row is in the log or in its conflict file.
+// Two pods keep one log open, add rows to it and call fsync after each. Every row is in the log once (mark.go).
 func TestTwoMountsFsyncOneLog(t *testing.T) {
 	const pods = 2
 	bin := buildMountBinary(t)
@@ -287,23 +285,18 @@ func TestTwoMountsFsyncOneLog(t *testing.T) {
 					}()
 				}
 				all.Wait()
-				split := e.conflictFiles("log")
-				there := e.readRemote("log")
-				for _, name := range split {
-					there += e.readRemote(name)
+				n := map[string]int{}
+				for _, row := range e.rows("log") {
+					n[row]++
 				}
-				told := 0
 				for p := range pods {
-					if errs[p] != nil {
-						require.ErrorIs(t, errs[p], syscall.ESTALE, "pod %d", p)
-						told++
-					}
+					assert.NoError(t, errs[p], "pod %d", p)
 					for r := range wrote[p] {
-						assert.Contains(t, there, fmt.Sprintf("pod %d row %d\n", p, r))
+						assert.Equal(t, 1, n[fmt.Sprintf("pod %d row %d", p, r)], "pod %d row %d", p, r)
 					}
 				}
-				assert.Equal(t, len(split), told, "each pod that was split off was told")
-				t.Logf("MEASURED %s: rows %v of %d each, conflict files %d", c.name, wrote, c.rows, len(split))
+				assert.Empty(t, e.conflictFiles("log"))
+				t.Logf("MEASURED %s: rows %v of %d each", c.name, wrote, c.rows)
 			})
 		})
 	}
