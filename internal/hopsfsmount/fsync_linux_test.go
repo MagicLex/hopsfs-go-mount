@@ -309,10 +309,16 @@ func TestWhoWaitsForAnFsync(t *testing.T) {
 		small := e.appender("small")
 		defer small.Close()
 		e.add(small, "a row\n")
-		took, err = timed(small.Sync)
+		other := make(chan error, 1)
+		go func() { other <- small.Sync() }()
+		select {
+		case err := <-other:
+			assert.NoError(e.t, err)
+		case <-time.After(3 * time.Second):
+			e.t.Error("another file's fsync waits for the one that hangs")
+			defer func() { <-other }()
+		}
 		close(held)
-		require.NoError(e.t, err)
-		assert.Less(e.t, took, 3*time.Second, "another file's fsync")
 		require.NoError(e.t, <-large)
 	})
 }
