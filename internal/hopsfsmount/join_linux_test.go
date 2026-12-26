@@ -505,14 +505,24 @@ func TestARowThatWasSavedIsNeverLost(t *testing.T) {
 type lostSave struct {
 	HdfsAccessor
 	armed, away *atomic.Bool
-	notRun      bool  // the request was lost, not the answer
-	answer      error // errAway, or what a second try of the rename answers
+	notRun      bool         // the request was lost, not the answer
+	answer      error        // errAway, or what a second try of the rename answers
+	tomb        *atomic.Bool // the answer to the call that moves the hidden file away is lost too, once
 	after       func()
 }
 
 var errAway = &connectionFailure{sent: true, err: errors.New("the connection ended before the answer")}
 
 func (l lostSave) Rename2(oldPath, newPath string, options hdfs.RenameOptions) error {
+	if newPath == tombOf(oldPath) {
+		if l.away.Load() {
+			return errAway
+		}
+		if err := l.HdfsAccessor.Rename2(oldPath, newPath, options); err != nil || !l.tomb.CompareAndSwap(true, false) {
+			return err
+		}
+		return errAway
+	}
 	armed := strings.HasPrefix(path.Base(oldPath), ".hopsfs-") && l.armed.CompareAndSwap(true, false)
 	if !armed || !l.notRun {
 		if err := l.HdfsAccessor.Rename2(oldPath, newPath, options); err != nil || !armed {
@@ -538,10 +548,13 @@ func (l lostSave) OpenRead(p string) (ReadSeekCloser, error) {
 }
 
 func TestASaveWhoseAnswerIsLostWritesNoRowTwice(t *testing.T) {
-	for _, lost := range []string{"answer", "answer, tried again", "request"} {
+	for _, lost := range []string{"answer", "answer, tried again", "request", "request, and the tomb's answer"} {
 		for _, isNew := range []bool{false, true} {
+			if lost == "answer, tried again" && !isNew || lost == "request, and the tomb's answer" && isNew {
+				continue // a rename over a file is sent once, and a new file has no mark and no tomb
+			}
 			for _, third := range []bool{false, true} {
-				if lost == "request" && third {
+				if strings.HasPrefix(lost, "request") && third {
 					continue // that is another client's save before ours
 				}
 				for _, opened := range []bool{false, true} {
@@ -557,15 +570,13 @@ func TestASaveWhoseAnswerIsLostWritesNoRowTwice(t *testing.T) {
 							}
 							var answer error = errAway
 							if lost == "answer, tried again" {
-								answer = syscall.ENOENT
-								if isNew {
-									answer = syscall.EEXIST
-								}
+								answer = syscall.EEXIST
 							}
-							var armed, away atomic.Bool
+							var armed, away, tomb atomic.Bool
+							tomb.Store(lost == "request, and the tomb's answer")
 							theirs := first + "ours 1\ntheirs\n"
 							e.swapConnector(func(real HdfsAccessor) HdfsAccessor {
-								return lostSave{real, &armed, &away, lost == "request", answer, func() {
+								return lostSave{real, &armed, &away, strings.HasPrefix(lost, "request"), answer, &tomb, func() {
 									if third {
 										e.replaceRemote("log", theirs)
 									} else {
@@ -598,6 +609,7 @@ func TestASaveWhoseAnswerIsLostWritesNoRowTwice(t *testing.T) {
 								return
 							}
 							require.NoError(t, err)
+							assert.False(t, tomb.Load(), "the tomb's answer was lost")
 							same(t, first+"ours 1\nours 2\n", e.readRemote("log"), "the log")
 							assert.Empty(t, e.conflictFiles("log"))
 						})

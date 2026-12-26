@@ -1186,6 +1186,9 @@ func withMountFS(t testing.TB, srcDir string, delaySyncUntilClose bool, fn func(
 	withMountAndPrefixesFS(t, srcDir, delaySyncUntilClose, []string{"*"}, fn)
 }
 
+// mountAttempts is how often the test's mount tries a call: once, for quick failure.
+var mountAttempts = 1
+
 func withMountAndPrefixesFS(t testing.TB, srcDir string, delaySyncUntilClose bool, allowedPrefixes []string, fn func(mntPath string, hdfsAccessor HdfsAccessor, fileSystem *FileSystem)) {
 	t.Helper()
 
@@ -1203,7 +1206,7 @@ func withMountAndPrefixesFS(t testing.TB, srcDir string, delaySyncUntilClose boo
 
 	// Wrapping with FaultTolerantHdfsAccessor
 	retryPolicy := NewDefaultRetryPolicy(WallClock{})
-	retryPolicy.MaxAttempts = 1 // for quick failure
+	retryPolicy.MaxAttempts = mountAttempts
 	initTestProcess(t)
 	tlsEnabled, err := testTLSEnabled()
 	if err != nil {

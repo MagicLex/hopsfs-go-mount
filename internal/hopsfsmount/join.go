@@ -11,6 +11,7 @@ import (
 	"path"
 	"strings"
 	"syscall"
+	"time"
 
 	"bazil.org/fuse"
 	"github.com/colinmarc/hdfs/v2"
@@ -29,14 +30,23 @@ import (
 var joinMaxBytes uint64 = 64 << 20 // a variable for the tests
 
 // One save starts again because the file changed once more meanwhile: joinsPerSave times, and a small file up to
-// joinsOfSmall times, as long as that sends no more than joinMaxBytes. So two mounts that save one log all the
-// time both have their turns.
+// joinsOfSmall times, as long as that sends no more than joinMaxBytes and ends in time. So two mounts that save one
+// log all the time both have their turns.
 const joinsPerSave = 2
 
 var joinsOfSmall = 60 // a variable for the tests
 
-func (wb *WriteBehind) mayJoin(joins int, base *Attrs) bool {
-	return joins < joinsPerSave || joins < joinsOfSmall && base != nil && uint64(joins)*base.Size < joinMaxBytes
+// wbTurns is what a save has met: how often it started again behind another client's version, whether another mount took
+// it over, and until when it goes on beyond joinsPerSave.
+type wbTurns struct {
+	joins     int
+	takenOver bool
+	until     time.Time
+}
+
+func (wb *WriteBehind) mayJoin(turns wbTurns, base *Attrs) bool {
+	return turns.joins < joinsPerSave || turns.joins < joinsOfSmall && base != nil && uint64(turns.joins)*base.Size < joinMaxBytes &&
+		wb.fs.Clock.Now().Before(turns.until)
 }
 
 // errNotJoined: a program here would find another file under its handle.
@@ -170,7 +180,7 @@ func (wb *WriteBehind) joined(p string, file *FileINode, theirs Attrs, size int6
 	wb.mu.Lock()
 	defer wb.mu.Unlock()
 	if e, ok := wb.entries[p]; ok && e.file == file {
-		e.base = &theirs
+		e.base, e.marked = &theirs, nil
 		if e.counted {
 			wb.count(e, size)
 		}

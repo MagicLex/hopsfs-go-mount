@@ -79,10 +79,11 @@ type wbEntry struct {
 	err          error
 	reported     bool
 	conflictPath string
-	conflict     Attrs  // the version that this entry wrote there
-	doubt        *Attrs // a version whose rename to path was sent and not answered; nil: none
-	doubtTemp    string // its hidden file
-	upload       uint32 // in the name of the hidden file; 0: the next one gets a number of its own. Protected by file.dataMutex
+	conflict     Attrs    // the version that this entry wrote there
+	doubt        *Attrs   // a version whose rename to path was sent and not answered; nil: none
+	doubtTemp    string   // its hidden file
+	marked       []string // the hidden files that marks of ours on the version base name. Protected by file.dataMutex
+	upload       uint32   // in the name of the hidden file; 0: the next one gets a number of its own. Protected by file.dataMutex
 }
 
 // unresolved: the last upload failed or conflicted, and no later one landed.
@@ -486,7 +487,7 @@ func (wb *WriteBehind) publishGen(e *wbEntry, p string, base *Attrs, gen uint64,
 		err = e.err
 		logger.Error("Write-behind conflict: HopsFS keeps the other version", logger.Fields{Operation: Flush, Path: e.path, To: conflictPath})
 	default:
-		e.landed, e.base = gen, &tuple
+		e.landed, e.base, e.marked = gen, &tuple, nil
 		if e.staged > gen {
 			e.state = wbQueued
 			wb.queue = append(wb.queue, e)
@@ -550,15 +551,15 @@ func (wb *WriteBehind) publish(e *wbEntry, p string, base *Attrs, gen uint64) (A
 	if !e.file.refused.empty() {
 		return Attrs{}, "", errCut
 	}
-	joins, refusedAt := 0, time.Time{}
+	turns, refusedAt := wbTurns{until: wb.fs.RetryPolicy.StartOperation().Expires}, time.Time{}
 	for write := 1; ; write++ {
 		var err error
 		if base, err = wb.settleDoubt(e, p, base); err != nil {
 			return Attrs{}, "", err
 		}
-		tuple, conflict, err := wb.publishOnce(e, p, base, gen, joins)
+		tuple, conflict, err := wb.publishOnce(e, p, base, gen, turns)
 		if err == errJoined {
-			joins++
+			turns.joins++
 			write--
 			base = e.file.loadedBase
 			continue
@@ -576,6 +577,7 @@ func (wb *WriteBehind) publish(e *wbEntry, p string, base *Attrs, gen uint64) (A
 		if !errors.Is(err, errTempGone) || write == wbTempWrites {
 			return tuple, conflict, err
 		}
+		turns.takenOver = true
 		now, known := wb.pathAfterMoves(e)
 		if !known {
 			return Attrs{}, "", fmt.Errorf("%w, and a rename of %s has not ended", err, now)
@@ -623,7 +625,7 @@ func (wb *WriteBehind) pathAfterMoves(e *wbEntry) (string, bool) {
 	return e.path, true
 }
 
-func (wb *WriteBehind) publishOnce(e *wbEntry, p string, base *Attrs, gen uint64, joins int) (Attrs, string, error) {
+func (wb *WriteBehind) publishOnce(e *wbEntry, p string, base *Attrs, gen uint64, turns wbTurns) (Attrs, string, error) {
 	file := e.file
 	file.lockFileHandles()
 	lrwfp, ok := file.fileProxy.(*LocalRWFileProxy)
@@ -634,16 +636,20 @@ func (wb *WriteBehind) publishOnce(e *wbEntry, p string, base *Attrs, gen uint64
 	if e.upload == 0 {
 		e.upload = wbUploads.Add(1)
 	}
-	temp, mayJoin, marked := path.Join(path.Dir(p), wbTempName(path.Base(p), e.upload)), wb.mayJoin(joins, base), false
+	temp, mayJoin, marked := path.Join(path.Dir(p), wbTempName(path.Base(p), e.upload)), wb.mayJoin(turns, base), placed{}
+	again := func() { // writes to a file of another name: the mark of this one stands, and it may have been taken over
+		e.upload, marked = wbUploads.Add(1), placed{}
+		temp = path.Join(path.Dir(p), wbTempName(path.Base(p), e.upload))
+	}
 	group := file.attrs().DFSGroupName
 	// A save that has lost its turn has to fetch the other version and upload again, and the winner only has to upload.
-	// So the same mount would win each time. Such a save sets its mark before it uploads.
+	// So the same mount would win each time. Such a save sets its mark before it uploads. One that was taken over does so
+	// no more: its upload takes longer than others wait.
 	var first func() error
-	if joins > 0 && mayJoin && base != nil && base.Size <= firstMarkBytes {
+	if turns.joins > 0 && !turns.takenOver && mayJoin && base != nil && base.Size <= firstMarkBytes {
 		first = func() (err error) {
-			e.upload = 0
-			if marked, err = wb.markVersion(p, group, *base, temp); err == nil {
-				err = wb.stillThere(p, *base)
+			if err = wb.stillThere(p, *base); err == nil {
+				marked, err = wb.markVersion(e, p, group, *base, temp)
 			}
 			return err
 		}
@@ -658,18 +664,17 @@ func (wb *WriteBehind) publishOnce(e *wbEntry, p string, base *Attrs, gen uint64
 		if err == nil {
 			break
 		}
-		if err == errOtherVersion { // of first: the temp is empty
-			if rmErr := wb.fs.getDFSConnector().Remove(temp); rmErr != nil && rmErr != syscall.ENOENT {
-				logger.Warn("A hidden file stays", logger.Fields{Operation: Flush, Path: temp, Error: rmErr})
+		if err == errOtherVersion || err == errNoPlace { // of first: the temp is empty
+			wb.removeTemp(temp, marked)
+			if err == errOtherVersion {
+				if _, err := file.join(p, lrwfp); err == nil {
+					return Attrs{}, "", errJoined
+				} else if hopsFSAway(err) {
+					return Attrs{}, "", err
+				}
 			}
-			if _, err := file.join(p, lrwfp); err == nil {
-				return Attrs{}, "", errJoined
-			} else if hopsFSAway(err) {
-				return Attrs{}, "", err
-			}
-			first, joins, mayJoin = nil, joinsOfSmall, false // it cannot be joined: the upload finds out where it goes
-			e.upload = wbUploads.Add(1)
-			temp = path.Join(path.Dir(p), wbTempName(path.Base(p), e.upload))
+			first, mayJoin = nil, false // it cannot be joined: the upload finds out where it goes
+			again()
 			continue
 		}
 		wb.mu.Lock()
@@ -678,6 +683,9 @@ func (wb *WriteBehind) publishOnce(e *wbEntry, p string, base *Attrs, gen uint64
 		if moved {
 			return Attrs{}, "", errTempGone
 		}
+		if err == errTempGone { // taken over during the upload
+			wb.removeTemp(temp, marked)
+		}
 		if err == errTempGone || IsSuccessOrNonRetriableError(err) || !op.ShouldRetry("write-behind upload of %s: %s", p, err) {
 			if errors.Is(err, syscall.EDQUOT) { // its first blocks would stay, where no listing shows them
 				if rmErr := wb.fs.getDFSConnector().Remove(temp); rmErr != nil && rmErr != syscall.ENOENT {
@@ -685,6 +693,11 @@ func (wb *WriteBehind) publishOnce(e *wbEntry, p string, base *Attrs, gen uint64
 				}
 			}
 			return Attrs{}, "", err
+		}
+		if e.upload == 0 {
+			wb.removeTemp(temp, marked)
+			first = nil
+			again()
 		}
 	}
 	wb.mu.Lock()
@@ -714,23 +727,25 @@ func (wb *WriteBehind) publishOnce(e *wbEntry, p string, base *Attrs, gen uint64
 		if err == syscall.ENOENT || !sameVersion(current, *base) {
 			return wb.joinOrConflict(e, p, temp, tuple, gen, mayJoin && err == nil, lrwfp)
 		}
-		if !marked {
-			e.upload = 0 // from here on a mark can name this temp
-			if marked, err = wb.markVersion(p, group, *base, temp); err == nil {
-				err = wb.stillThere(p, *base)
-			}
-			if err == errOtherVersion {
-				return wb.joinOrConflict(e, p, temp, tuple, gen, mayJoin, lrwfp)
+		if marked.hidden == "" {
+			if marked, err = wb.markVersion(e, p, group, *base, temp); err == errOtherVersion || err == errNoPlace {
+				return wb.joinOrConflict(e, p, temp, tuple, gen, mayJoin && err == errOtherVersion, lrwfp)
 			} else if err != nil {
 				return Attrs{}, "", err
 			}
+		}
+		if lost, err := wb.markLost(marked); err != nil {
+			return Attrs{}, "", err
+		} else if lost {
+			wb.removeTemp(temp, marked)
+			return Attrs{}, "", errTempGone
 		}
 		wbStage("before-rename", p)
 		switch err := wb.fs.getDFSConnector().Rename2(temp, p, hdfs.RENAME_OPTION_NONE); {
 		case err == nil:
 			return tuple, "", nil
-		case err == syscall.ENOENT: // another mount took over, or a rename here took the folder along
-			if marked {
+		case err == syscall.ENOENT: // another mount took over, or a rename here took the folder along: a rename that may have run is not sent again
+			if marked.hidden != "" {
 				wb.removeTomb(tombOf(temp))
 			}
 			return Attrs{}, "", errTempGone
@@ -773,6 +788,9 @@ func (wb *WriteBehind) joinOrConflict(e *wbEntry, p, temp string, tuple Attrs, g
 	if mayJoin {
 		_, err := e.file.join(p, lrwfp)
 		if err == nil {
+			if e.upload == 0 { // a mark can name the temp, so the next upload does not write over it
+				wb.removeTemp(temp, placed{})
+			}
 			return Attrs{}, "", errJoined
 		}
 		if hopsFSAway(err) {

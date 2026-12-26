@@ -43,6 +43,7 @@ type HdfsAccessor interface {
 	Rename2(oldPath string, newPath string,
 		options hdfs.RenameOptions) error // Renames a file or directory
 	SetMark(path string, j int, value string) error  // Sets the attribute j of a save, mark.go; EEXIST when it is there, ENOSPC when the file has no place for one more
+	Chtimes(path string, mtime time.Time) error      // Sets the modification time of the file, in whole seconds
 	Mark(path string, j int) (string, error)         // Reads the attribute j of a save; "" when the file has none
 	EnsureConnected() error                          // Ensures HDFS accessor is connected to the HDFS name node
 	Chown(path string, owner, group string) error    // Changes the owner and group of the file
@@ -637,6 +638,19 @@ func (dfs *HdfsAccessorImpl) Rename2(oldPath string, newPath string, options hdf
 
 	logger.Debug("Backend Rename2", logger.Fields{Operation: Rename2, From: oldPath, To: newPath, Duration: fmt.Sprintf("%.3fms", duration.Seconds()*1000)})
 	return unwrapAndTranslateError(err)
+}
+
+// Sets the modification time of the file
+func (dfs *HdfsAccessorImpl) Chtimes(path string, mtime time.Time) error {
+	dfs.lockHadoopClient()
+	defer dfs.unlockHadoopClient()
+
+	if dfs.MetadataClient == nil {
+		if err := dfs.connectMetadataClient(); err != nil {
+			return unwrapAndTranslateError(err)
+		}
+	}
+	return unwrapAndTranslateError(dfs.MetadataClient.Chtimes(path, mtime, mtime))
 }
 
 // Sets the attribute j of a save
