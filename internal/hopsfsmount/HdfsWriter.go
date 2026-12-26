@@ -19,6 +19,7 @@ type HdfsWriter interface {
 	Flush() error                     // Flushes all the data
 	Close() error                     // Closes the stream
 	Truncate() error                  // Truncate the HDFS file at a given position
+	SyncBlocks()                      // Has each block from now on in the bucket before its end is acknowledged
 	FileID() uint64                   // The id of the file, which stays when its name goes to another file. 0: unknown
 }
 
@@ -34,6 +35,8 @@ func NewHdfsWriter(backendWriter *hdfs.FileWriter) HdfsWriter {
 }
 
 func (w *hdfsWriterImpl) FileID() uint64 { return w.BackendWriter.FileId() }
+
+func (w *hdfsWriterImpl) SyncBlocks() { w.BackendWriter.SyncBlocks() }
 
 // Seeks to a given position
 func (w *hdfsWriterImpl) Seek(pos int64) error {

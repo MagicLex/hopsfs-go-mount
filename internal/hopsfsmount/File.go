@@ -562,6 +562,9 @@ func (file *FileINode) flushAttempt(operation string) (err error) {
 		return err
 	}
 
+	if operation == Fsync {
+		w.SyncBlocks() // the program is told that its bytes are saved, so a lost datanode may not take them along
+	}
 	uploadStartTime := time.Now()
 	written := uint64(0)
 	b := make([]byte, 65536) // Allocate buffer once and reuse
